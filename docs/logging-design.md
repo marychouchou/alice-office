@@ -184,7 +184,7 @@ token 三件組，見 `docs/router-hermes-agent-protocol.md`），Hermes 只在
 （新 epoch 的第一輪，Hermes 要等第一次 chat completions 才會建立）視為基準 0；任一次讀取
 失敗（逾時、非 2xx、回應格式不符）兩個欄位一律回 `None`，代表「不知道」而非「這一輪打了
 0 次」，且從不讓這個讀取失敗拖垮或掩蓋原本的回覆。欄位也補進 `AgentReply`（供
-`core._ask_agent` 使用）與 §5.7 的 `TurnEnvelope`，兩個 sink 都不是 JSONL only——純數字，
+`agent_turn.ask_agent` 使用）與 §5.7 的 `TurnEnvelope`，兩個 sink 都不是 JSONL only——純數字，
 沒有內容或身分疑慮。**已知取捨**：`tool_errors`（工具呼叫中失敗幾次）目前沒有加——
 Hermes 只在容器內 `logs/agent.log`／`errors.log` 印一行
 `WARNING agent.tool_executor: Tool X returned error`（`tool_executor.py` 的
@@ -439,21 +439,41 @@ collector 送進 Loki、保留 30 天、任何 operator 都查得到，而且沒
 |---|---|
 | `schema_version`, `ts`, `request_id`, `event_id`, `channel`, `room_key` | 同前 |
 | `session_id` | 這一輪送給 Hermes 的 session id（含 epoch）——**對回 `state.db.sessions.id` 的 join key** |
-| `outcome` | `replied` / `observed` / `reset` / `blocked` / `agent_failed` / `silence`；後五種在 `state.db` 裡**沒有對應紀錄**，這是 envelope 存在的主因 |
+| `outcome` | `replied` / `observed` / `reset` / `blocked` / `agent_failed` / `silence`；後五種在 `state.db` 裡**沒有對應紀錄**，這是 envelope 存在的主因。**`blocked` 是遺留值**：2026-09-18 起 Google 授權改成不擋訊息（延遲授權＋逐人授權，見 `docs/google-auth-per-member-plan.md`），程式碼不再產生它，`Outcome` Literal 只是保留讓舊 envelope／既有查詢工具還讀得懂歷史資料 |
 | `inbound_text` | **JSONL only**。只在 Hermes 自己沒記的那些 outcome 才填（`core._TEXT_IN_STATE_DB` = `replied` + `silence`；`silence` 也進了 agent，所以同樣不重複記）。`agent_failed` 刻意保留：它有一半的情況（容器起不來、連不上）根本沒碰到 Hermes，這份 envelope 是唯一記得使用者說了什麼的地方 |
 | `is_group`, `addressed` | 群組脈絡，Hermes 只看到合併後的 prompt。兩個都是布林，兩個 sink 都有 |
 | `sender_id`, `sender_name` | **JSONL only**。群組發言者身分 |
-| `gate_status`, `rotated`, `agent_duration_ms`, `prompt_tokens`, `error` | 同前 |
+| `gate_status` | `ok` / `unauthorized`（發話者沒有可用 token——不擋訊息，但這一輪的 system prompt 會多帶一段提示，見 `group_context.GOOGLE_AUTH_MISSING_HINT`；只有在 agent 這輪其實用不到 Google 時才會留下這個值）/ `notice`（token 有效但缺 Drive scope，仍照常呼叫 agent）/ `auth_link`（這輪回覆含 Google 授權連結——`auth_links.publish_auth_links` 把 marker 換成連結後覆寫掉前面的值，見 `docs/google-auth-per-member-plan.md` §3.3）/ `None`（observe、reset 短路，沒跑到判斷這一步）。舊版的 `blocked` 不會再出現，理由同上 |
+| `rotated`, `agent_duration_ms`, `prompt_tokens`, `error` | 同前 |
 | `tool_calls`, `api_calls` | 這一輪 Hermes 內部的工具呼叫次數／LLM API 呼叫次數，`None`＝未知（沒有呼叫或讀取失敗）。兩個都不是 JSONL only——純數字，兩個 sink 都有。來源與取捨見 §5.1 的 2026-09-15 補充 |
-| `delivered` | adapter 送回 LINE 是否成功——`agent_failed` 現在也會送出一則固定提示（逾時／一般失敗兩種措辭，見 `core.AGENT_TIMEOUT_NOTICE`／`AGENT_FAILURE_NOTICE`），所以它的 `delivered` 不再恆為 null，只有 `observed`／`silence` 這種真的沒東西可送的 outcome 才是 null——**改由 adapter 在送完後發出 envelope**，而不是 core；core 只組好 envelope 回傳給 adapter（`process_inbound` 回傳型別從 `list[str]` 變成含 texts 與 envelope 的 dataclass） |
+| `delivered` | adapter 送回 LINE 是否成功——`agent_failed` 現在也會送出一則固定提示（逾時／一般失敗兩種措辭，見 `agent_turn.AGENT_TIMEOUT_NOTICE`／`AGENT_FAILURE_NOTICE`），所以它的 `delivered` 不再恆為 null，只有 `observed`／`silence` 這種真的沒東西可送的 outcome 才是 null——**改由 adapter 在送完後發出 envelope**，而不是 core；core 只組好 envelope 回傳給 adapter（`process_inbound` 回傳型別從 `list[str]` 變成含 texts 與 envelope 的 dataclass） |
 
 `process_inbound` 拆成 `_route` + 薄包裝的做法不變；只是發出點移到 adapter，讓
 `delivered` 能一次寫進去而不是事後補一行 error log。
 
+**延遲授權新增的 structlog 事件**（2026-09-18，`auth_links.py`／`core.py` 的
+`struct_logger`，都走 `room_key`／`member` 這兩個 contextvars 過濾）：
+
+| 事件 | 何時 | 層級 |
+|---|---|---|
+| `auth_link_issued` | `publish_auth_links` 把 marker 換成連結、寫完 pending 檔之後 | INFO |
+| `pending_auth_unreadable` | `router_state/pending_auth/<member_key>.json` 存在但讀不了（OSError） | ERROR |
+| `pending_auth_cleanup_failed` | 讀完 pending 檔後想刪掉卻失敗 | ERROR |
+| `pending_auth_malformed` | pending 檔內容不是合法 JSON／缺欄位／`InboundMessage` 驗證失敗 | ERROR |
+| `pending_auth_expired` | pending 檔存在且格式正確，但已超過 `PENDING_AUTH_TTL_SECONDS`（10 分鐘），不重跑 | INFO |
+| `auth_resume_started` | `resume_pending_auth` 找到未過期的 pending，準備呼叫 `adapter.resume(msg)` 之前 | INFO |
+| `auth_resume_empty` | 該成員授權完成，但沒有 pending 訊息（單純重新授權，或已被更早一次重跑消耗掉） | INFO |
+| `auth_resume_no_adapter` | pending 訊息的 `channel` 在這個 process 沒有掛載對應的 adapter | ERROR |
+| `auth_resume_failed` | `resume_pending_auth` 整個 try 區塊拋出例外（含 `adapter.resume` 本身失敗） | ERROR |
+
+這些事件都發生在 OAuth callback 觸發的背景 task 裡（`on_authorized` hook），跟原本
+那次 webhook request 的 `request_id` 對不上——查一次授權後重跑的完整過程，要用
+`room_key`／`member` 過濾，不能用 `request_id`。
+
 **`error` 欄位不能直接塞 `str(exc)`**（2026-09-14 review 後改）：pydantic 的
 `ValidationError.__str__` 會把它拒絕的那個值一起印出來——在這條路徑上那就是 agent 的
 回覆文字，正好是 log stream 不能帶的東西；反過來 `str(httpx.ReadTimeout(""))` 是空字串，
-欄位會變成沒有資訊的 `"agent: "`。`core._describe_error` 因此只組
+欄位會變成沒有資訊的 `"agent: "`。`conversation_log.describe_error` 因此只組
 `"<origin>: <例外類別名>"`，非 pydantic 的例外再接一段截到 200 字的訊息，pydantic 的則
 只留錯誤數量與欄位路徑（`exc.error_count()` / `loc`），永遠不碰 `input`。
 
@@ -635,7 +655,7 @@ start 之間房間容器被 `docker rm` 掉時 `NotFound` 不會落到建立路�
       因此與 log 設定完全解耦。Loki 那條路仍走 `alice.conversation` logger 發
       `conversation_turn` 事件，與原案相同。
 - [x] `core.process_inbound` 拆成 `_route` + 薄包裝，回傳含 `texts` 與 envelope 草稿的
-      `InboundResult`；`_ask_agent`／`_ask_group_agent` 改回傳 `AgentTurn` dataclass，
+      `InboundResult`；`agent_turn.ask_agent`／`_ask_group_agent` 改回傳 `AgentTurn` dataclass，
       帶回 `session_id`／`duration_ms`／`prompt_tokens`／`rotated`／`error`／outcome
       （`silence` 與 `agent_failed` 因此不再共用「回 None」）。各 adapter 送完訊息後填
       `delivered` 並呼叫 `record_turn`；LINE 的 `_deliver_reply` 改回傳 bool，
@@ -756,7 +776,7 @@ start 之間房間容器被 `docker rm` 掉時 `NotFound` 不會落到建立路�
       錯的（`group_context` 的說明就寫著在飛的 turn 期間會收到第二則訊息），已改掉。
       CLI 也不再用 `id(envelope)` 判斷「這個 envelope 被認領了沒」，改用
       `EnvelopeIndex.bound` 裡的位置。
-- [x] **`error` 欄位不再夾帶內容**（`core._describe_error`，見 §5.7）。
+- [x] **`error` 欄位不再夾帶內容**（`conversation_log.describe_error`，見 §5.7）。
 - [x] **讀不動的 envelope 行不再靜默丟掉**：`read_envelopes` 改成逐行串流（不再
       `read_text()` 整檔進記憶體），數出解析失敗的行數與 `schema_version` 超前的行數，
       CLI 印成 warning。

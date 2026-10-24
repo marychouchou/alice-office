@@ -2,27 +2,24 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import threading
 import time
 from collections.abc import Callable, Iterator
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
-import httpx
 import pytest
 from pydantic import ValidationError
 
+from alice_office_router.agent_turn import AGENT_FAILURE_NOTICE, AGENT_TIMEOUT_NOTICE
 from alice_office_router.channels.base import InboundMessage
 from alice_office_router.config import Settings
-from alice_office_router.core import AGENT_FAILURE_NOTICE, AGENT_TIMEOUT_NOTICE
 from alice_office_router.hermes_client import AgentReply
 from alice_office_router.session_hygiene import RESET_CONFIRMATION, SessionState, load_state
 
 TEST_SECRET = "test_channel_secret"
 TEST_TOKEN = "test_channel_access_token"
 
-_BLOCKED_MSG = "請先授權 Google 帳號：https://example.com/oauth/start?user_id=room_aaa"
 _NOTICE_MSG = "缺少 Drive 授權：https://example.com/oauth/start?user_id=room_aaa"
 
 
@@ -61,7 +58,7 @@ def _recording_ask(
             Exception instance to raise for that session id.
 
     Returns:
-        (fake_ask, calls) — patch core.ask_hermes_agent with fake_ask and read
+        (fake_ask, calls) — patch agent_turn.ask_hermes_agent with fake_ask and read
         the recorded (session_id, text, system) tuples from calls afterwards.
     """
     calls: list[SimpleNamespace] = []
@@ -127,47 +124,21 @@ def _group_msg(
     )
 
 
+# Also defined in tests/test_warmup.py (same fixture; keep in sync): two
+# pipeline tests here assert that a turn no longer starts a warm-up.
 @pytest.fixture
 def warmups() -> Iterator[dict[str, asyncio.Task[None]]]:
-    """Give each gate-blocked test a clean warm-up registry.
+    """Give each warm-up test a clean warm-up registry.
 
     Yields:
-        core's `_warmups` dict, emptied before and after the test so an
+        warmup's `_warmups` dict, emptied before and after the test so an
         in-flight task from another test can never change the outcome.
     """
-    from alice_office_router.core import _warmups
+    from alice_office_router.warmup import _warmups
 
     _warmups.clear()
     yield _warmups
     _warmups.clear()
-
-
-@pytest.fixture
-def probed() -> Iterator[set[str]]:
-    """Give each gate-blocked test a clean agent-probe registry.
-
-    Yields:
-        core's `_probed` set, emptied before and after the test so a room
-        another test already probed never skips this test's probe.
-    """
-    from alice_office_router.core import _probed
-
-    _probed.clear()
-    yield _probed
-    _probed.clear()
-
-
-async def _settle_warmups() -> None:
-    """Await every in-flight container warm-up.
-
-    Must be called *inside* the test's `patch(...)` block: the warm-up task
-    resolves `core.get_or_create_container` when it first runs, which is only
-    after `process_inbound` has returned, so a test that leaves the patch
-    before settling would hand the real docker call to a worker thread.
-    """
-    from alice_office_router.core import _warmups
-
-    await asyncio.gather(*_warmups.values())
 
 
 # ---------------------------------------------------------------------------
@@ -185,11 +156,11 @@ async def test_ok_status_returns_only_agent_reply(tmp_path: Path) -> None:
     with (
         patch("alice_office_router.core.check_google_authorization", return_value=("ok", None)),
         patch(
-            "alice_office_router.core.get_or_create_container",
+            "alice_office_router.agent_turn.get_or_create_container",
             return_value="http://hermes_line_room_AAA:8642",
         ) as mock_get_container,
         patch(
-            "alice_office_router.core.ask_hermes_agent",
+            "alice_office_router.agent_turn.ask_hermes_agent",
             new=AsyncMock(return_value=AgentReply(text="哈囉，我是 Hermes")),
         ) as mock_ask,
     ):
@@ -227,11 +198,11 @@ async def test_outbox_marker_in_a_reply_becomes_a_download_url(tmp_path: Path) -
     with (
         patch("alice_office_router.core.check_google_authorization", return_value=("ok", None)),
         patch(
-            "alice_office_router.core.get_or_create_container",
+            "alice_office_router.agent_turn.get_or_create_container",
             return_value="http://hermes_line_room_AAA:8642",
         ),
         patch(
-            "alice_office_router.core.ask_hermes_agent",
+            "alice_office_router.agent_turn.ask_hermes_agent",
             new=AsyncMock(return_value=AgentReply(text=f"做好了：\noutbox://{token}")),
         ),
     ):
@@ -248,333 +219,319 @@ async def test_outbox_marker_in_a_reply_becomes_a_download_url(tmp_path: Path) -
 # ---------------------------------------------------------------------------
 
 
-async def test_blocked_returns_auth_message_and_warms_container_then_agent(
-    warmups: dict[str, asyncio.Task[None]], probed: set[str]
-) -> None:
-    """A "blocked" gate returns only the auth message; the agent sees the probe, not the user."""
-    from alice_office_router.core import WARMUP_PROMPT, process_inbound
+async def test_token_symlink_is_swapped_to_the_speaker_before_the_gate(tmp_path: Path) -> None:
+    """Every turn repoints the room's tokens.json at the speaker, before anything reads it.
 
-    settings = _settings()
+    Both the gate and the agent's Google MCPs read whatever tokens.json
+    points at, so the swap has to be the first thing the turn does — and it
+    has to name the speaker, not the room, in a group.
+    """
+    from alice_office_router.core import process_inbound
+
+    settings = _settings(DATA_DIR=tmp_path)
+    order: list[str] = []
+
+    with (
+        patch("alice_office_router.core.select_member_tokens") as mock_select,
+        patch("alice_office_router.core.check_google_authorization") as mock_gate,
+        patch(
+            "alice_office_router.agent_turn.get_or_create_container",
+            return_value="http://hermes_line_C1:8642",
+        ),
+        patch(
+            "alice_office_router.agent_turn.ask_hermes_agent",
+            new=AsyncMock(return_value=AgentReply(text="好")),
+        ),
+    ):
+        mock_select.side_effect = lambda *args: order.append("select")
+        mock_gate.side_effect = lambda *args: (order.append("gate"), ("ok", None))[1]
+        await process_inbound(_group_msg(sender_id="U_SPEAKER"), settings)
+
+    mock_select.assert_called_once_with(settings, "line_C1", "u_speaker")
+    assert order == ["select", "gate"]
+
+
+async def test_a_real_symlink_swap_nudges_the_container_s_google_mount(tmp_path: Path) -> None:
+    """Docker Desktop leaves the replaced symlink at EINVAL until the mount is opendir()ed.
+
+    The nudge has to sit between the swap and the agent turn — both still
+    under the room lock — or the Google MCPs read the stale handle.
+    """
+    from alice_office_router.core import process_inbound
+
+    settings = _settings(DATA_DIR=tmp_path)
+    order: list[str] = []
+
+    def _record_agent(*args: object, **kwargs: object) -> AgentReply:
+        order.append("agent")
+        return AgentReply(text="好")
+
+    with (
+        patch("alice_office_router.core.select_member_tokens", return_value=True),
+        patch("alice_office_router.core.refresh_google_mount") as mock_refresh,
+        patch("alice_office_router.core.check_google_authorization", return_value=("ok", None)),
+        patch(
+            "alice_office_router.agent_turn.get_or_create_container",
+            return_value="http://hermes_line_C1:8642",
+        ),
+        patch("alice_office_router.agent_turn.ask_hermes_agent", new=AsyncMock()) as mock_ask,
+    ):
+        mock_refresh.side_effect = lambda *args: order.append("refresh")
+        mock_ask.side_effect = _record_agent
+        await process_inbound(_group_msg(sender_id="U_SPEAKER"), settings)
+
+    mock_refresh.assert_called_once_with("line_C1")
+    assert order == ["refresh", "agent"]
+
+
+async def test_no_symlink_change_means_no_container_exec(tmp_path: Path) -> None:
+    """The 1:1 steady state repoints nothing, so it must not pay a docker exec per message."""
+    from alice_office_router.core import process_inbound
+
+    settings = _settings(DATA_DIR=tmp_path)
+
+    with (
+        patch("alice_office_router.core.select_member_tokens", return_value=False),
+        patch("alice_office_router.core.refresh_google_mount") as mock_refresh,
+        patch("alice_office_router.core.check_google_authorization", return_value=("ok", None)),
+        patch(
+            "alice_office_router.agent_turn.get_or_create_container",
+            return_value="http://hermes_line_room_AAA:8642",
+        ),
+        patch(
+            "alice_office_router.agent_turn.ask_hermes_agent",
+            new=AsyncMock(return_value=AgentReply(text="好")),
+        ),
+    ):
+        await process_inbound(_msg(), settings)
+
+    mock_refresh.assert_not_called()
+
+
+async def test_token_symlink_swap_for_a_direct_room_uses_the_room_key(tmp_path: Path) -> None:
+    """A 1:1 room's member is the room itself, so it swaps to the same file every turn."""
+    from alice_office_router.core import process_inbound
+
+    settings = _settings(DATA_DIR=tmp_path)
+
+    with (
+        patch("alice_office_router.core.select_member_tokens") as mock_select,
+        patch("alice_office_router.core.check_google_authorization", return_value=("ok", None)),
+        patch(
+            "alice_office_router.agent_turn.get_or_create_container",
+            return_value="http://hermes_line_room_AAA:8642",
+        ),
+        patch(
+            "alice_office_router.agent_turn.ask_hermes_agent",
+            new=AsyncMock(return_value=AgentReply(text="好")),
+        ),
+    ):
+        await process_inbound(_msg(), settings)
+
+    mock_select.assert_called_once_with(settings, "line_room_AAA", "line_room_aaa")
+
+
+async def test_a_speaker_without_a_google_token_still_reaches_the_agent(
+    tmp_path: Path, warmups: dict[str, asyncio.Task[None]]
+) -> None:
+    """The gate stopped blocking on 2026-09-18: an unauthorized room gets a real answer.
+
+    Deliberately runs the real `check_google_authorization` (Google fully
+    configured, no token anywhere) rather than a patched one — the point of
+    the test is that this combination no longer short-circuits the turn.
+    """
+    from alice_office_router.core import process_inbound
+
+    settings = _settings(DATA_DIR=tmp_path, PUBLIC_BASE_URL="https://router.example.com")
+    settings.google_web_creds_path.parent.mkdir(parents=True, exist_ok=True)
+    settings.google_web_creds_path.write_text("{}", encoding="utf-8")
 
     with (
         patch(
-            "alice_office_router.core.check_google_authorization",
-            return_value=("blocked", _BLOCKED_MSG),
-        ),
-        patch(
-            "alice_office_router.core.get_or_create_container",
+            "alice_office_router.agent_turn.get_or_create_container",
             return_value="http://hermes_line_room_AAA:8642",
         ) as mock_get_container,
-        patch("alice_office_router.core.ask_hermes_agent", new=AsyncMock()) as mock_ask,
-        patch("alice_office_router.core.delete_hermes_session", new=AsyncMock()) as mock_delete,
+        patch(
+            "alice_office_router.agent_turn.ask_hermes_agent",
+            new=AsyncMock(return_value=AgentReply(text="今天是 9 月 18 日")),
+        ) as mock_ask,
     ):
-        texts = (await process_inbound(_msg(), settings)).texts
-        # The reply is ready before the warm-up has run: nothing waited on it.
-        assert texts == [_BLOCKED_MSG]
-        assert "line_room_AAA" in warmups
-        await _settle_warmups()
+        result = await process_inbound(_msg("今天幾號"), settings)
 
     mock_get_container.assert_called_once_with("line_room_AAA", settings)
-    # The user's own text is never sent: the one agent call is the throwaway
-    # probe, on its own session id and its own (short) ceiling.
-    mock_ask.assert_awaited_once_with(
-        "http://hermes_line_room_AAA:8642",
-        "warmup-probe",
-        WARMUP_PROMPT,
-        "test_api_server_key",
-        idle_timeout_seconds=120.0,
-        max_seconds=120.0,
-    )
-    # ...and the probe leaves nothing behind in the room's state.db.
-    mock_delete.assert_awaited_once_with(
-        "http://hermes_line_room_AAA:8642", "warmup-probe", "test_api_server_key"
-    )
-    assert "line_room_AAA" in probed
-    assert warmups == {}
-
-
-async def test_blocked_probe_failure_is_a_warning_and_leaves_the_room_unprobed(
-    warmups: dict[str, asyncio.Task[None]], probed: set[str], caplog: pytest.LogCaptureFixture
-) -> None:
-    """A failed probe costs the user's first turn its cold start, nothing else."""
-    from alice_office_router.core import process_inbound
-
-    settings = _settings()
-
-    with (
-        patch(
-            "alice_office_router.core.check_google_authorization",
-            return_value=("blocked", _BLOCKED_MSG),
-        ),
-        patch(
-            "alice_office_router.core.get_or_create_container",
-            return_value="http://hermes_line_room_AAA:8642",
-        ),
-        patch(
-            "alice_office_router.core.ask_hermes_agent",
-            new=AsyncMock(side_effect=ValueError("Hermes agent failed: x")),
-        ),
-        patch("alice_office_router.core.delete_hermes_session", new=AsyncMock()) as mock_delete,
-        caplog.at_level(logging.WARNING, logger="alice_office_router.core"),
-    ):
-        result = await process_inbound(_msg(), settings)
-        await _settle_warmups()
-
-    # The blocked turn itself is untouched by the probe's outcome.
-    assert result.texts == [_BLOCKED_MSG]
-    assert result.envelope.outcome == "blocked"
-    warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
-    assert any("warm-up probe failed" in message for message in warnings)
-    assert not [r for r in caplog.records if r.levelno >= logging.ERROR]
-    # A half-run probe may still have made Hermes create the session.
-    mock_delete.assert_awaited_once()
-    # Not probed, so a later blocked message retries.
-    assert probed == set()
-    assert warmups == {}
-
-
-async def test_blocked_probe_session_delete_failure_is_a_warning_only(
-    warmups: dict[str, asyncio.Task[None]], probed: set[str], caplog: pytest.LogCaptureFixture
-) -> None:
-    """A stray probe session is worth a log line, not a re-probe of a warm agent."""
-    from alice_office_router.core import process_inbound
-
-    settings = _settings()
-
-    with (
-        patch(
-            "alice_office_router.core.check_google_authorization",
-            return_value=("blocked", _BLOCKED_MSG),
-        ),
-        patch(
-            "alice_office_router.core.get_or_create_container",
-            return_value="http://hermes_line_room_AAA:8642",
-        ),
-        patch("alice_office_router.core.ask_hermes_agent", new=AsyncMock()),
-        patch(
-            "alice_office_router.core.delete_hermes_session",
-            new=AsyncMock(side_effect=httpx.ConnectError("x")),
-        ),
-        caplog.at_level(logging.WARNING, logger="alice_office_router.core"),
-    ):
-        await process_inbound(_msg(), settings)
-        await _settle_warmups()
-
-    warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
-    assert any("Could not delete warm-up session" in message for message in warnings)
-    # The agent itself is warm — that is what `_probed` records.
-    assert "line_room_AAA" in probed
-    assert warmups == {}
-
-
-async def test_blocked_twice_probes_the_agent_only_once(
-    warmups: dict[str, asyncio.Task[None]], probed: set[str]
-) -> None:
-    """A second blocked message after the first warm-up finished re-warms the container only."""
-    from alice_office_router.core import process_inbound
-
-    settings = _settings()
-
-    with (
-        patch(
-            "alice_office_router.core.check_google_authorization",
-            return_value=("blocked", _BLOCKED_MSG),
-        ),
-        patch(
-            "alice_office_router.core.get_or_create_container",
-            return_value="http://hermes_line_room_AAA:8642",
-        ) as mock_get_container,
-        patch("alice_office_router.core.ask_hermes_agent", new=AsyncMock()) as mock_ask,
-        patch("alice_office_router.core.delete_hermes_session", new=AsyncMock()),
-    ):
-        await process_inbound(_msg(), settings)
-        await _settle_warmups()
-        await process_inbound(_msg(), settings)
-        await _settle_warmups()
-
-    # Resolving an existing container is cheap; a second ~28k-token probe of an
-    # already-warm agent is not.
-    assert mock_get_container.call_count == 2
     mock_ask.assert_awaited_once()
-    assert probed == {"line_room_AAA"}
+    assert result.texts == ["今天是 9 月 18 日"]
+    assert result.envelope.outcome == "replied"
+    # The gate noticed the missing token and said so to the agent, not the room;
+    # the agent answered without Google, so that is what the envelope keeps.
+    assert result.envelope.gate_status == "unauthorized"
+    # No warm-up is triggered any more: the turn itself resolved the container.
+    assert warmups == {}
 
 
-async def test_blocked_probe_unexpected_error_ends_in_the_error_log(
-    warmups: dict[str, asyncio.Task[None]], probed: set[str], caplog: pytest.LogCaptureFixture
+async def test_auth_marker_in_a_reply_becomes_the_speaker_s_authorization_link(
+    tmp_path: Path,
 ) -> None:
-    """An exception the probe does not expect is logged, not left on a dead task."""
+    """A Google tool that reported "no token" ends as a clickable link, not a placeholder."""
+    from alice_office_router.auth_links import AUTH_MARKER
     from alice_office_router.core import process_inbound
 
-    settings = _settings()
+    settings = _settings(DATA_DIR=tmp_path, PUBLIC_BASE_URL="https://router.example.com")
+    settings.google_web_creds_path.parent.mkdir(parents=True, exist_ok=True)
+    settings.google_web_creds_path.write_text("{}", encoding="utf-8")
 
     with (
         patch(
-            "alice_office_router.core.check_google_authorization",
-            return_value=("blocked", _BLOCKED_MSG),
-        ),
-        patch(
-            "alice_office_router.core.get_or_create_container",
+            "alice_office_router.agent_turn.get_or_create_container",
             return_value="http://hermes_line_room_AAA:8642",
         ),
         patch(
-            "alice_office_router.core.ask_hermes_agent",
-            new=AsyncMock(side_effect=RuntimeError("boom")),
+            "alice_office_router.agent_turn.ask_hermes_agent",
+            new=AsyncMock(return_value=AgentReply(text=f"要看你的行事曆，先授權：\n{AUTH_MARKER}")),
         ),
-        patch("alice_office_router.core.delete_hermes_session", new=AsyncMock()) as mock_delete,
-        caplog.at_level(logging.ERROR, logger="alice_office_router.core"),
     ):
-        await process_inbound(_msg(), settings)
-        await _settle_warmups()
+        result = await process_inbound(_msg("明天有什麼會"), settings)
 
-    errors = [r.getMessage() for r in caplog.records if r.levelno == logging.ERROR]
-    assert len(errors) == 1
-    assert "warm-up failed" in errors[0]
-    assert "agent: RuntimeError: boom" in errors[0]
-    # Cleanup still ran on the way out.
-    mock_delete.assert_awaited_once()
-    assert probed == set()
-    assert warmups == {}
+    assert result.texts == [
+        "要看你的行事曆，先授權：\n請點此連結 Google 帳號（只會連結你自己的帳號）：\n"
+        "https://router.example.com/oauth/start"
+        "?user_id=line_room_AAA&member=line_room_aaa"
+    ]
+    # The issued link outranks the gate's own "unauthorized" in the turn envelope.
+    assert result.envelope.gate_status == "auth_link"
+    # The question is parked for the resume step to re-run after authorization.
+    assert settings.room_pending_auth_path("line_room_AAA", "line_room_aaa").exists()
 
 
-async def test_blocked_warmup_failure_is_logged_and_keeps_the_auth_reply(
-    warmups: dict[str, asyncio.Task[None]], probed: set[str], caplog: pytest.LogCaptureFixture
-) -> None:
-    """A warm-up that fails is logged for the operator; the blocked turn is unchanged."""
+async def test_an_unidentified_group_speaker_still_reaches_the_agent(tmp_path: Path) -> None:
+    """A group speaker LINE won't name has no token by definition — and is not gated for it."""
     from alice_office_router.core import process_inbound
 
-    settings = _settings()
+    settings = _settings(DATA_DIR=tmp_path, PUBLIC_BASE_URL="https://router.example.com")
+    settings.google_web_creds_path.parent.mkdir(parents=True, exist_ok=True)
+    settings.google_web_creds_path.write_text("{}", encoding="utf-8")
 
     with (
         patch(
-            "alice_office_router.core.check_google_authorization",
-            return_value=("blocked", _BLOCKED_MSG),
+            "alice_office_router.agent_turn.get_or_create_container",
+            return_value="http://hermes_line_C1:8642",
         ),
         patch(
-            "alice_office_router.core.get_or_create_container",
-            side_effect=RuntimeError("did not become ready"),
-        ),
-        patch("alice_office_router.core.ask_hermes_agent", new=AsyncMock()) as mock_ask,
-        patch("alice_office_router.core.delete_hermes_session", new=AsyncMock()),
-        caplog.at_level(logging.ERROR),
+            "alice_office_router.agent_turn.ask_hermes_agent",
+            new=AsyncMock(return_value=AgentReply(text="好的")),
+        ) as mock_ask,
     ):
-        result = await process_inbound(_msg(), settings)
-        await _settle_warmups()
+        result = await process_inbound(_group_msg(sender_id=None, sender_name=None), settings)
 
-    # No container, no probe: the second step never gets a URL to talk to.
-    mock_ask.assert_not_awaited()
-    assert probed == set()
-    assert result.texts == [_BLOCKED_MSG]
-    assert result.envelope.outcome == "blocked"
-    assert result.envelope.error is None
-    errors = [record.getMessage() for record in caplog.records if record.levelno == logging.ERROR]
-    assert len(errors) == 1
-    assert "warm-up failed" in errors[0]
-    assert "container: RuntimeError: did not become ready" in errors[0]
-    # A failed warm-up leaves no entry behind, so the next blocked message retries.
-    assert warmups == {}
+    mock_ask.assert_awaited_once()
+    assert result.texts == ["好的"]
+    assert result.envelope.gate_status == "ok"
 
 
-async def test_blocked_twice_warms_once_while_in_flight(
-    warmups: dict[str, asyncio.Task[None]], probed: set[str]
+async def test_an_unauthorized_speaker_s_turn_warns_the_agent_in_its_system_prompt(
+    tmp_path: Path,
 ) -> None:
-    """A second blocked message during a running warm-up reuses it, not a second thread."""
+    """A speaker with no token is announced to the agent, not left to a tool failure.
+
+    The marker rule alone only fires once a Google tool has failed, and the
+    third-party calendar MCP's credential error has been seen to read as
+    something else entirely — so the router says it up front instead.
+    """
     from alice_office_router.core import process_inbound
+    from alice_office_router.group_context import DIRECT_SYSTEM_PROMPT, GOOGLE_AUTH_MISSING_HINT
 
-    settings = _settings()
-    release = threading.Event()
-
-    def _slow_container(room_key: str, config: Settings) -> str:
-        release.wait(2)
-        return "http://hermes_line_room_AAA:8642"
+    settings = _settings(DATA_DIR=tmp_path)
+    fake_ask, calls = _recording_ask(lambda _session: AgentReply(text="好"))
 
     with (
         patch(
             "alice_office_router.core.check_google_authorization",
-            return_value=("blocked", _BLOCKED_MSG),
+            return_value=("unauthorized", None),
         ),
         patch(
-            "alice_office_router.core.get_or_create_container", side_effect=_slow_container
-        ) as mock_get_container,
-        patch("alice_office_router.core.ask_hermes_agent", new=AsyncMock()),
-        patch("alice_office_router.core.delete_hermes_session", new=AsyncMock()),
-    ):
-        try:
-            await process_inbound(_msg(), settings)
-            await process_inbound(_msg(), settings)
-            assert len(warmups) == 1
-        finally:
-            # Release the parked thread and settle inside the patch even when
-            # the assertion fails, so no task outlives the mock.
-            release.set()
-            await _settle_warmups()
-
-    assert mock_get_container.call_count == 1
-
-
-async def test_cancel_warmups_logs_and_cancels_in_flight_tasks(
-    warmups: dict[str, asyncio.Task[None]], probed: set[str], caplog: pytest.LogCaptureFixture
-) -> None:
-    """Shutdown cancels the tracked warm-ups and says so; the thread finishes on its own."""
-    from alice_office_router.core import cancel_warmups, process_inbound
-
-    settings = _settings()
-    release = threading.Event()
-
-    def _slow_container(room_key: str, config: Settings) -> str:
-        release.wait(2)
-        return "http://hermes_line_room_AAA:8642"
-
-    with (
-        patch(
-            "alice_office_router.core.check_google_authorization",
-            return_value=("blocked", _BLOCKED_MSG),
-        ),
-        patch("alice_office_router.core.get_or_create_container", side_effect=_slow_container),
-        patch("alice_office_router.core.ask_hermes_agent", new=AsyncMock()),
-        patch("alice_office_router.core.delete_hermes_session", new=AsyncMock()),
-        caplog.at_level(logging.INFO, logger="alice_office_router.core"),
-    ):
-        try:
-            await process_inbound(_msg(), settings)
-            task = warmups["line_room_AAA"]
-            # A task cancelled before its first step never enters the
-            # coroutine (so nothing logs); let it reach the to_thread await.
-            await asyncio.sleep(0)
-            cancel_warmups()
-            await asyncio.wait([task])
-        finally:
-            release.set()
-
-    assert task.cancelled()
-    assert any("cancelled at shutdown" in record.getMessage() for record in caplog.records)
-    assert warmups == {}
-
-
-async def test_blocked_warmup_retries_after_previous_finished(
-    warmups: dict[str, asyncio.Task[None]],
-) -> None:
-    """Deduplication is in-flight only: once a warm-up has finished, the next blocked message warms again."""
-    from alice_office_router.core import process_inbound
-
-    settings = _settings()
-
-    with (
-        patch(
-            "alice_office_router.core.check_google_authorization",
-            return_value=("blocked", _BLOCKED_MSG),
-        ),
-        patch(
-            "alice_office_router.core.get_or_create_container",
+            "alice_office_router.agent_turn.get_or_create_container",
             return_value="http://hermes_line_room_AAA:8642",
-        ) as mock_get_container,
-        patch("alice_office_router.core.ask_hermes_agent", new=AsyncMock()),
+        ),
+        patch("alice_office_router.agent_turn.ask_hermes_agent", new=fake_ask),
     ):
-        await process_inbound(_msg(), settings)
-        await _settle_warmups()
-        await process_inbound(_msg(), settings)
-        await _settle_warmups()
+        result = await process_inbound(_msg("明天有什麼會"), settings)
 
-    assert mock_get_container.call_count == 2
+    assert calls[0].system == f"{DIRECT_SYSTEM_PROMPT}\n\n{GOOGLE_AUTH_MISSING_HINT}"
+    # Nothing is blocked and nothing extra is pushed to the room.
+    assert result.texts == ["好"]
+    # The agent answered without needing Google, so the gate's own verdict stands.
+    assert result.envelope.gate_status == "unauthorized"
+
+
+async def test_an_unauthorized_group_speaker_s_turn_warns_the_agent_too(tmp_path: Path) -> None:
+    """The hint rides on the group prompt as well, not only the 1:1 one."""
+    from alice_office_router.core import process_inbound
+    from alice_office_router.group_context import GOOGLE_AUTH_MISSING_HINT, GROUP_SYSTEM_PROMPT
+
+    settings = _settings(DATA_DIR=tmp_path)
+    fake_ask, calls = _recording_ask(lambda _session: AgentReply(text="好"))
+
+    with (
+        patch(
+            "alice_office_router.core.check_google_authorization",
+            return_value=("unauthorized", None),
+        ),
+        patch(
+            "alice_office_router.agent_turn.get_or_create_container",
+            return_value="http://hermes_line_C1:8642",
+        ),
+        patch("alice_office_router.agent_turn.ask_hermes_agent", new=fake_ask),
+    ):
+        await process_inbound(_group_msg("幫我看行事曆"), settings)
+
+    assert calls[0].system == f"{GROUP_SYSTEM_PROMPT}\n\n{GOOGLE_AUTH_MISSING_HINT}"
+
+
+async def test_an_authorized_speaker_s_turn_carries_no_auth_hint(tmp_path: Path) -> None:
+    """The ordinary turn's system prompt is untouched — the hint is not a standing rule."""
+    from alice_office_router.core import process_inbound
+    from alice_office_router.group_context import DIRECT_SYSTEM_PROMPT
+
+    settings = _settings(DATA_DIR=tmp_path)
+    fake_ask, calls = _recording_ask(lambda _session: AgentReply(text="好"))
+
+    with (
+        patch("alice_office_router.core.check_google_authorization", return_value=("ok", None)),
+        patch(
+            "alice_office_router.agent_turn.get_or_create_container",
+            return_value="http://hermes_line_room_AAA:8642",
+        ),
+        patch("alice_office_router.agent_turn.ask_hermes_agent", new=fake_ask),
+    ):
+        await process_inbound(_msg("今天幾號"), settings)
+
+    assert calls[0].system == DIRECT_SYSTEM_PROMPT
+
+
+async def test_an_unauthorized_turn_that_emits_the_marker_is_recorded_as_auth_link(
+    tmp_path: Path,
+) -> None:
+    """The agent took the hint: the issued link overwrites "unauthorized" in the envelope."""
+    from alice_office_router.auth_links import AUTH_MARKER
+    from alice_office_router.core import process_inbound
+
+    settings = _settings(DATA_DIR=tmp_path, PUBLIC_BASE_URL="https://router.example.com")
+    settings.google_web_creds_path.parent.mkdir(parents=True, exist_ok=True)
+    settings.google_web_creds_path.write_text("{}", encoding="utf-8")
+
+    with (
+        patch(
+            "alice_office_router.agent_turn.get_or_create_container",
+            return_value="http://hermes_line_room_AAA:8642",
+        ),
+        patch(
+            "alice_office_router.agent_turn.ask_hermes_agent",
+            new=AsyncMock(return_value=AgentReply(text=f"需要看行事曆：\n{AUTH_MARKER}")),
+        ),
+    ):
+        result = await process_inbound(_msg("明天有什麼會"), settings)
+
+    assert result.envelope.gate_status == "auth_link"
 
 
 async def test_notice_returns_notice_then_agent_reply(tmp_path: Path) -> None:
@@ -589,11 +546,11 @@ async def test_notice_returns_notice_then_agent_reply(tmp_path: Path) -> None:
             return_value=("notice", _NOTICE_MSG),
         ),
         patch(
-            "alice_office_router.core.get_or_create_container",
+            "alice_office_router.agent_turn.get_or_create_container",
             return_value="http://hermes_line_room_AAA:8642",
         ) as mock_get_container,
         patch(
-            "alice_office_router.core.ask_hermes_agent",
+            "alice_office_router.agent_turn.ask_hermes_agent",
             new=AsyncMock(return_value=AgentReply(text="哈囉，我是 Hermes")),
         ),
     ):
@@ -619,11 +576,11 @@ async def test_agent_error_returns_the_failure_notice(tmp_path: Path) -> None:
     with (
         patch("alice_office_router.core.check_google_authorization", return_value=("ok", None)),
         patch(
-            "alice_office_router.core.get_or_create_container",
+            "alice_office_router.agent_turn.get_or_create_container",
             return_value="http://hermes_line_room_AAA:8642",
         ),
         patch(
-            "alice_office_router.core.ask_hermes_agent",
+            "alice_office_router.agent_turn.ask_hermes_agent",
             new=AsyncMock(side_effect=ValueError("boom")),
         ),
     ):
@@ -641,10 +598,10 @@ async def test_container_error_returns_the_failure_notice_and_skips_agent() -> N
     with (
         patch("alice_office_router.core.check_google_authorization", return_value=("ok", None)),
         patch(
-            "alice_office_router.core.get_or_create_container",
+            "alice_office_router.agent_turn.get_or_create_container",
             side_effect=RuntimeError("boom"),
         ),
-        patch("alice_office_router.core.ask_hermes_agent", new=AsyncMock()) as mock_ask,
+        patch("alice_office_router.agent_turn.ask_hermes_agent", new=AsyncMock()) as mock_ask,
     ):
         texts = (await process_inbound(_msg(), settings)).texts
 
@@ -664,11 +621,11 @@ async def test_notice_kept_when_agent_fails(tmp_path: Path) -> None:
             return_value=("notice", _NOTICE_MSG),
         ),
         patch(
-            "alice_office_router.core.get_or_create_container",
+            "alice_office_router.agent_turn.get_or_create_container",
             return_value="http://hermes_line_room_AAA:8642",
         ),
         patch(
-            "alice_office_router.core.ask_hermes_agent",
+            "alice_office_router.agent_turn.ask_hermes_agent",
             new=AsyncMock(side_effect=ValueError("boom")),
         ),
     ):
@@ -693,8 +650,8 @@ async def test_unaddressed_group_message_is_observed_and_short_circuits() -> Non
     with (
         patch("alice_office_router.core.record_observed") as mock_record,
         patch("alice_office_router.core.check_google_authorization") as mock_gate,
-        patch("alice_office_router.core.get_or_create_container") as mock_container,
-        patch("alice_office_router.core.ask_hermes_agent", new=AsyncMock()) as mock_ask,
+        patch("alice_office_router.agent_turn.get_or_create_container") as mock_container,
+        patch("alice_office_router.agent_turn.ask_hermes_agent", new=AsyncMock()) as mock_ask,
     ):
         texts = (
             await process_inbound(_group_msg("userA 跟 userB 問早", addressed=False), settings)
@@ -721,11 +678,11 @@ async def test_addressed_group_builds_tagged_prompt_under_system_message(tmp_pat
         patch("alice_office_router.core.peek_observed", return_value=observed),
         patch("alice_office_router.core.clear_observed") as mock_clear,
         patch(
-            "alice_office_router.core.get_or_create_container",
+            "alice_office_router.agent_turn.get_or_create_container",
             return_value="http://hermes_line_C1:8642",
         ),
         patch(
-            "alice_office_router.core.ask_hermes_agent",
+            "alice_office_router.agent_turn.ask_hermes_agent",
             new=AsyncMock(return_value=AgentReply(text="好的，已安排")),
         ) as mock_ask,
     ):
@@ -753,11 +710,11 @@ async def test_group_agent_failure_keeps_buffer(tmp_path: Path) -> None:
         patch("alice_office_router.core.peek_observed", return_value=[]),
         patch("alice_office_router.core.clear_observed") as mock_clear,
         patch(
-            "alice_office_router.core.get_or_create_container",
+            "alice_office_router.agent_turn.get_or_create_container",
             return_value="http://hermes_line_C1:8642",
         ),
         patch(
-            "alice_office_router.core.ask_hermes_agent",
+            "alice_office_router.agent_turn.ask_hermes_agent",
             new=AsyncMock(side_effect=ValueError("boom")),
         ),
     ):
@@ -780,11 +737,11 @@ async def test_group_agent_failure_notifies_without_dropping_real_observed_backg
     with (
         patch("alice_office_router.core.check_google_authorization", return_value=("ok", None)),
         patch(
-            "alice_office_router.core.get_or_create_container",
+            "alice_office_router.agent_turn.get_or_create_container",
             return_value="http://hermes_line_C1:8642",
         ),
         patch(
-            "alice_office_router.core.ask_hermes_agent",
+            "alice_office_router.agent_turn.ask_hermes_agent",
             new=AsyncMock(side_effect=ValueError("boom")),
         ),
     ):
@@ -809,11 +766,11 @@ async def test_group_silence_token_is_dropped_but_buffer_cleared(tmp_path: Path)
         patch("alice_office_router.core.peek_observed", return_value=[]),
         patch("alice_office_router.core.clear_observed") as mock_clear,
         patch(
-            "alice_office_router.core.get_or_create_container",
+            "alice_office_router.agent_turn.get_or_create_container",
             return_value="http://hermes_line_C1:8642",
         ),
         patch(
-            "alice_office_router.core.ask_hermes_agent",
+            "alice_office_router.agent_turn.ask_hermes_agent",
             new=AsyncMock(return_value=AgentReply(text="NO_REPLY")),
         ),
     ):
@@ -837,8 +794,8 @@ async def test_reset_command_confirms_rotates_and_skips_agent(tmp_path: Path) ->
 
     with (
         patch("alice_office_router.core.check_google_authorization") as mock_gate,
-        patch("alice_office_router.core.get_or_create_container") as mock_container,
-        patch("alice_office_router.core.ask_hermes_agent", new=AsyncMock()) as mock_ask,
+        patch("alice_office_router.agent_turn.get_or_create_container") as mock_container,
+        patch("alice_office_router.agent_turn.ask_hermes_agent", new=AsyncMock()) as mock_ask,
     ):
         texts = (await process_inbound(_msg("/new"), settings)).texts
 
@@ -859,8 +816,8 @@ async def test_group_reset_clears_observed_buffer(tmp_path: Path) -> None:
 
     with (
         patch("alice_office_router.core.check_google_authorization") as mock_gate,
-        patch("alice_office_router.core.get_or_create_container") as mock_container,
-        patch("alice_office_router.core.ask_hermes_agent", new=AsyncMock()) as mock_ask,
+        patch("alice_office_router.agent_turn.get_or_create_container") as mock_container,
+        patch("alice_office_router.agent_turn.ask_hermes_agent", new=AsyncMock()) as mock_ask,
     ):
         texts = (await process_inbound(_group_msg("/new"), settings)).texts
 
@@ -898,10 +855,10 @@ async def test_idle_rotation_generates_handoff_then_injects_into_new_epoch(
     with (
         patch("alice_office_router.core.check_google_authorization", return_value=("ok", None)),
         patch(
-            "alice_office_router.core.get_or_create_container",
+            "alice_office_router.agent_turn.get_or_create_container",
             return_value="http://hermes_line_room_AAA:8642",
         ),
-        patch("alice_office_router.core.ask_hermes_agent", new=fake_ask),
+        patch("alice_office_router.agent_turn.ask_hermes_agent", new=fake_ask),
     ):
         texts = (await process_inbound(_msg("今天的進度"), settings)).texts
 
@@ -939,10 +896,10 @@ async def test_handoff_failure_still_rotates_clean_slate(tmp_path: Path) -> None
     with (
         patch("alice_office_router.core.check_google_authorization", return_value=("ok", None)),
         patch(
-            "alice_office_router.core.get_or_create_container",
+            "alice_office_router.agent_turn.get_or_create_container",
             return_value="http://hermes_line_room_AAA:8642",
         ),
-        patch("alice_office_router.core.ask_hermes_agent", new=fake_ask),
+        patch("alice_office_router.agent_turn.ask_hermes_agent", new=fake_ask),
     ):
         texts = (await process_inbound(_msg("今天的進度"), settings)).texts
 
@@ -973,10 +930,10 @@ async def test_group_idle_rotation_wraps_tagged_prompt(tmp_path: Path) -> None:
         patch("alice_office_router.core.peek_observed", return_value=[]),
         patch("alice_office_router.core.clear_observed"),
         patch(
-            "alice_office_router.core.get_or_create_container",
+            "alice_office_router.agent_turn.get_or_create_container",
             return_value="http://hermes_line_C1:8642",
         ),
-        patch("alice_office_router.core.ask_hermes_agent", new=fake_ask),
+        patch("alice_office_router.agent_turn.ask_hermes_agent", new=fake_ask),
     ):
         texts = (await process_inbound(_group_msg(), settings)).texts
 
@@ -997,11 +954,11 @@ async def test_successful_turn_records_token_watermark(tmp_path: Path) -> None:
     with (
         patch("alice_office_router.core.check_google_authorization", return_value=("ok", None)),
         patch(
-            "alice_office_router.core.get_or_create_container",
+            "alice_office_router.agent_turn.get_or_create_container",
             return_value="http://hermes_line_room_AAA:8642",
         ),
         patch(
-            "alice_office_router.core.ask_hermes_agent",
+            "alice_office_router.agent_turn.ask_hermes_agent",
             new=AsyncMock(return_value=AgentReply(text="回覆", prompt_tokens=4321)),
         ),
     ):
@@ -1027,11 +984,11 @@ async def test_envelope_outcome_replied_carries_session_and_latency(tmp_path: Pa
     with (
         patch("alice_office_router.core.check_google_authorization", return_value=("ok", None)),
         patch(
-            "alice_office_router.core.get_or_create_container",
+            "alice_office_router.agent_turn.get_or_create_container",
             return_value="http://hermes_line_room_AAA:8642",
         ),
         patch(
-            "alice_office_router.core.ask_hermes_agent",
+            "alice_office_router.agent_turn.ask_hermes_agent",
             new=AsyncMock(return_value=AgentReply(text="回覆", prompt_tokens=27000)),
         ),
     ):
@@ -1061,11 +1018,11 @@ async def test_envelope_carries_the_reply_call_counts(tmp_path: Path) -> None:
     with (
         patch("alice_office_router.core.check_google_authorization", return_value=("ok", None)),
         patch(
-            "alice_office_router.core.get_or_create_container",
+            "alice_office_router.agent_turn.get_or_create_container",
             return_value="http://hermes_line_room_AAA:8642",
         ),
         patch(
-            "alice_office_router.core.ask_hermes_agent",
+            "alice_office_router.agent_turn.ask_hermes_agent",
             new=AsyncMock(
                 return_value=AgentReply(text="回覆", tool_calls=11, api_calls=14),
             ),
@@ -1112,31 +1069,30 @@ async def test_envelope_outcome_reset(tmp_path: Path) -> None:
     assert result.envelope.gate_status is None
 
 
-async def test_envelope_outcome_blocked_records_the_gate_status(
-    warmups: dict[str, asyncio.Task[None]],
-) -> None:
-    """A gate block is invisible to Hermes; the envelope is the only record of it."""
+async def test_envelope_records_the_gate_status_of_a_normal_turn(tmp_path: Path) -> None:
+    """The gate's verdict rides every envelope, so a room's turns stay queryable by it."""
     from alice_office_router.core import process_inbound
 
-    settings = _settings()
+    settings = _settings(DATA_DIR=tmp_path)
 
     with (
+        patch("alice_office_router.core.check_google_authorization", return_value=("ok", None)),
         patch(
-            "alice_office_router.core.check_google_authorization",
-            return_value=("blocked", _BLOCKED_MSG),
+            "alice_office_router.agent_turn.get_or_create_container",
+            return_value="http://hermes_line_room_AAA:8642",
         ),
         patch(
-            "alice_office_router.core.get_or_create_container",
-            return_value="http://hermes_line_room_AAA:8642",
+            "alice_office_router.agent_turn.ask_hermes_agent",
+            new=AsyncMock(return_value=AgentReply(text="好")),
         ),
     ):
         result = await process_inbound(_msg("幫我看 Drive"), settings)
-        await _settle_warmups()
 
-    assert result.envelope.outcome == "blocked"
-    assert result.envelope.gate_status == "blocked"
-    assert result.envelope.inbound_text == "幫我看 Drive"
-    assert result.envelope.session_id is None
+    assert result.envelope.outcome == "replied"
+    assert result.envelope.gate_status == "ok"
+    # A replied turn's text is already in state.db; the envelope must not copy it.
+    assert result.envelope.inbound_text is None
+    assert result.envelope.session_id == "line_room_AAA"
 
 
 async def test_envelope_outcome_agent_failed_records_the_error(tmp_path: Path) -> None:
@@ -1148,11 +1104,11 @@ async def test_envelope_outcome_agent_failed_records_the_error(tmp_path: Path) -
     with (
         patch("alice_office_router.core.check_google_authorization", return_value=("ok", None)),
         patch(
-            "alice_office_router.core.get_or_create_container",
+            "alice_office_router.agent_turn.get_or_create_container",
             return_value="http://hermes_line_room_AAA:8642",
         ),
         patch(
-            "alice_office_router.core.ask_hermes_agent",
+            "alice_office_router.agent_turn.ask_hermes_agent",
             new=AsyncMock(side_effect=ValueError("boom")),
         ),
     ):
@@ -1176,7 +1132,7 @@ async def test_envelope_outcome_agent_failed_when_the_container_is_unreachable()
     with (
         patch("alice_office_router.core.check_google_authorization", return_value=("ok", None)),
         patch(
-            "alice_office_router.core.get_or_create_container",
+            "alice_office_router.agent_turn.get_or_create_container",
             side_effect=RuntimeError("no docker"),
         ),
     ):
@@ -1201,11 +1157,11 @@ async def test_envelope_outcome_silence(tmp_path: Path) -> None:
         patch("alice_office_router.core.peek_observed", return_value=[]),
         patch("alice_office_router.core.clear_observed"),
         patch(
-            "alice_office_router.core.get_or_create_container",
+            "alice_office_router.agent_turn.get_or_create_container",
             return_value="http://hermes_line_C1:8642",
         ),
         patch(
-            "alice_office_router.core.ask_hermes_agent",
+            "alice_office_router.agent_turn.ask_hermes_agent",
             new=AsyncMock(return_value=AgentReply(text="NO_REPLY")),
         ),
     ):
@@ -1233,11 +1189,11 @@ async def test_timeout_error_names_the_exception_type_not_its_empty_message(
     with (
         patch("alice_office_router.core.check_google_authorization", return_value=("ok", None)),
         patch(
-            "alice_office_router.core.get_or_create_container",
+            "alice_office_router.agent_turn.get_or_create_container",
             return_value="http://hermes_line_room_AAA:8642",
         ),
         patch(
-            "alice_office_router.core.ask_hermes_agent",
+            "alice_office_router.agent_turn.ask_hermes_agent",
             new=AsyncMock(side_effect=httpx.ReadTimeout("")),
         ),
     ):
@@ -1257,11 +1213,11 @@ async def test_ceiling_timeout_error_gets_the_timeout_notice(tmp_path: Path) -> 
     with (
         patch("alice_office_router.core.check_google_authorization", return_value=("ok", None)),
         patch(
-            "alice_office_router.core.get_or_create_container",
+            "alice_office_router.agent_turn.get_or_create_container",
             return_value="http://hermes_line_room_AAA:8642",
         ),
         patch(
-            "alice_office_router.core.ask_hermes_agent",
+            "alice_office_router.agent_turn.ask_hermes_agent",
             new=AsyncMock(side_effect=TimeoutError()),
         ),
     ):
@@ -1281,11 +1237,11 @@ async def test_agent_reported_failure_gets_the_generic_failure_notice(tmp_path: 
     with (
         patch("alice_office_router.core.check_google_authorization", return_value=("ok", None)),
         patch(
-            "alice_office_router.core.get_or_create_container",
+            "alice_office_router.agent_turn.get_or_create_container",
             return_value="http://hermes_line_room_AAA:8642",
         ),
         patch(
-            "alice_office_router.core.ask_hermes_agent",
+            "alice_office_router.agent_turn.ask_hermes_agent",
             new=AsyncMock(side_effect=ValueError("Hermes agent failed: tool crashed")),
         ),
     ):
@@ -1312,10 +1268,12 @@ async def test_validation_error_never_carries_the_rejected_input(
         caplog.at_level(logging.ERROR),
         patch("alice_office_router.core.check_google_authorization", return_value=("ok", None)),
         patch(
-            "alice_office_router.core.get_or_create_container",
+            "alice_office_router.agent_turn.get_or_create_container",
             return_value="http://hermes_line_room_AAA:8642",
         ),
-        patch("alice_office_router.core.ask_hermes_agent", new=AsyncMock(side_effect=failure)),
+        patch(
+            "alice_office_router.agent_turn.ask_hermes_agent", new=AsyncMock(side_effect=failure)
+        ),
     ):
         result = await process_inbound(_msg(), settings)
 
@@ -1344,10 +1302,10 @@ async def test_envelope_records_rotation_and_request_context(tmp_path: Path) -> 
     with (
         patch("alice_office_router.core.check_google_authorization", return_value=("ok", None)),
         patch(
-            "alice_office_router.core.get_or_create_container",
+            "alice_office_router.agent_turn.get_or_create_container",
             return_value="http://hermes_line_room_AAA:8642",
         ),
-        patch("alice_office_router.core.ask_hermes_agent", new=fake_ask),
+        patch("alice_office_router.agent_turn.ask_hermes_agent", new=fake_ask),
         bound_contextvars(request_id="req-1", event_id="evt-1"),
     ):
         result = await process_inbound(_msg("今天的進度"), settings)
@@ -1371,11 +1329,11 @@ async def test_envelope_has_no_request_context_outside_a_request(tmp_path: Path)
     with (
         patch("alice_office_router.core.check_google_authorization", return_value=("ok", None)),
         patch(
-            "alice_office_router.core.get_or_create_container",
+            "alice_office_router.agent_turn.get_or_create_container",
             return_value="http://hermes_line_room_AAA:8642",
         ),
         patch(
-            "alice_office_router.core.ask_hermes_agent",
+            "alice_office_router.agent_turn.ask_hermes_agent",
             new=AsyncMock(return_value=AgentReply(text="回覆")),
         ),
     ):
@@ -1436,10 +1394,10 @@ async def test_same_room_turns_run_one_at_a_time(
     with (
         patch("alice_office_router.core.check_google_authorization", return_value=("ok", None)),
         patch(
-            "alice_office_router.core.get_or_create_container",
+            "alice_office_router.agent_turn.get_or_create_container",
             return_value="http://hermes_line_room_AAA:8642",
         ),
-        patch("alice_office_router.core.ask_hermes_agent", new=_ask),
+        patch("alice_office_router.agent_turn.ask_hermes_agent", new=_ask),
         patch("alice_office_router.core.struct_logger", new=Mock()) as mock_struct_logger,
     ):
         first = asyncio.create_task(process_inbound(_msg("第一則"), settings))
@@ -1494,10 +1452,10 @@ async def test_different_rooms_are_not_serialized(
     with (
         patch("alice_office_router.core.check_google_authorization", return_value=("ok", None)),
         patch(
-            "alice_office_router.core.get_or_create_container",
+            "alice_office_router.agent_turn.get_or_create_container",
             return_value="http://hermes_room:8642",
         ),
-        patch("alice_office_router.core.ask_hermes_agent", new=_ask),
+        patch("alice_office_router.agent_turn.ask_hermes_agent", new=_ask),
     ):
         await asyncio.wait_for(
             asyncio.gather(

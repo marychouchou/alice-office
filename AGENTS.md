@@ -39,7 +39,7 @@ WebFetch），不要憑記憶寫 API 呼叫——這兩個都是會改版的外�
 | 不開手機 LINE 要測 end-to-end 時 | `docs/testing-paths.md` |
 | 服務跑得起來但行為不對、要追 log／容器內 debug 時 | `docs/troubleshooting.md` |
 | 要改 log 輸出格式、加 log 欄位、或部署／擴充集中式 log 堆疊（Loki／Alloy／Grafana）前 | `docs/logging-design.md` |
-| 要實作 task10（延遲授權＋群組逐人授權）前 | `docs/google-auth-per-member-plan.md`（計畫，尚未實作） |
+| 要改 Google 授權流程（延遲授權、群組逐人 token、授權後自動接續）前 | `docs/google-auth-per-member-plan.md`（設計紀錄）；圖解版 `docs/google-auth-per-member-design.html` |
 
 歷史決策紀錄（想知道「為什麼當初這樣做」才讀）：`channel-interface-design.md`、
 `channel-interface-plan.md`、`mcp-plugin-per-room-migration.md`、
@@ -111,7 +111,7 @@ LINE Platform → POST /webhooks/line（LineAdapter）→ core.process_inbound �
 ## Commands
 
 - `uv sync` — 安裝依賴
-- `uv run fastapi dev` — 啟動開發伺服器（localhost:8000）
+- `uv run fastapi dev src/alice_office_router/main.py --reload-dir src` — 啟動開發伺服器（localhost:8000；src layout 所以要指定檔案，`--reload-dir src` 避免 data/ 的寫入觸發重載）
 - `uv run pytest` — 執行所有測試
 - `uv run pytest tests/test_foo.py::test_bar -v` — 執行單一測試
 - `uv run pytest --cov=src --cov-report=term-missing` — 含覆蓋率
@@ -159,7 +159,7 @@ codebase 變大時的結構規則。每一條都是「訊號 → 動作」，看
 能不能靠改資料結構或初始化方式讓正常路徑直接涵蓋它，而不是保留 if 繞過去。
 特殊情況的數量反映的是資料結構／介面設計得好不好。
 
-- repo 內做對的例子：`google_oauth._load_tokens` 對不存在的檔案直接回 `{}`，
+- repo 內做對的例子：`google_tokens.load_member_tokens` 對不存在的檔案直接回 `{}`，
   所以所有呼叫端都沒有「tokens.json 還沒建立」的分支。新的讀取類 helper 比照辦理
   （在邊界把缺失正規化掉，讓呼叫端只有一條路徑）。
 - 邊界提醒：`_seed_templates` 的 `if dest_dir.exists(): continue` 是 write-once
@@ -178,6 +178,11 @@ codebase 變大時的結構規則。每一條都是「訊號 → 動作」，看
 | agent 的人設／自我認知（是誰、語氣、行為原則） | `src/hermes/SOUL.md`（write-once seed 到每房間 `data/<room_id>/SOUL.md`＝Hermes identity 層），**不是** `group_context.py` 的 `*_SYSTEM_PROMPT`（那只管回覆形狀）也不是 skill |
 | 「這則訊息該不該進 agent」的 gate 判斷（如 Google OAuth gate） | 獨立模組提供回傳 status 的純函式（比照 `google_oauth.check_google_authorization`），router 只呼叫、不寫判斷內容 |
 | 對 Hermes agent 的 HTTP 協定 | `hermes_client.py` |
+| 訊息分派管線本身（observe 短路 → reset → token 換檔 → gate → agent → seam → envelope 草稿）、room turn lock | `core.py`，只分派，各步驟的內容不放這裡 |
+| 單一 agent 回合怎麼跑、怎麼失敗（容器解析 → session 輪替與交接 → Hermes 呼叫 → 逾時／失敗提示文案） | `agent_turn.py` |
+| 房間冷啟動策略（follow／join 觸發的背景暖機、探針、去重、shutdown 取消） | `warmup.py` |
+| Google 授權連結的發放、停放與授權後接續（marker 替換、pending 讀寫、`resume_pending_auth`） | `auth_links.py` |
+| log stream 的 `error` 欄位可以帶什麼（例外 → 字串的內容安全規則） | `conversation_log.describe_error` |
 | 環境變數與路徑推導 | `config.py` 的 Settings |
 | 新的 agent 能力（工具） | `src/hermes/mcp/<name>/` 或 `src/hermes/plugin/` 的 template，不是 router 的功能 |
 | agent 在每個房間都該知道的環境事實（用哪個 Python、檔案在哪） | `src/hermes/skill/alice/runtime-env/SKILL.md`（烤進 image，見 `Dockerfile.hermes`），不是 config.yaml 也不是 plugin |
