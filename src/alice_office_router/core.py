@@ -28,6 +28,7 @@ import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field, replace
+from datetime import UTC, datetime
 
 import structlog
 from structlog.contextvars import bound_contextvars
@@ -56,6 +57,7 @@ from alice_office_router.session_hygiene import (
     check_reset_command,
     reset_session,
 )
+from alice_office_router.turn_context import build_turn_context
 
 logger = logging.getLogger(__name__)
 # Structured sink for the events an operator filters on by field (structlog
@@ -146,18 +148,19 @@ def _context_value(key: str) -> str | None:
     return value if isinstance(value, str) else None
 
 
-def _with_extra(prompt: str, extra: str | None) -> str:
-    """Layer a single-turn note on top of a channel's system prompt.
+def _system_for_turn(prompt: str, extra: str | None) -> str:
+    """Layer this turn's own notes on top of a channel's system prompt.
 
     Args:
         prompt: The room-shape system prompt for this turn (DIRECT or GROUP).
         extra: What this turn alone adds, or None when it adds nothing.
 
     Returns:
-        `prompt` unchanged when there is nothing to add, else the two joined by
-        a blank line.
+        The prompt, today's date table (turn_context) and any extra note,
+        separated by blank lines.
     """
-    return prompt if extra is None else f"{prompt}\n\n{extra}"
+    parts = (prompt, build_turn_context(datetime.now(UTC)), extra)
+    return "\n\n".join(part for part in parts if part is not None)
 
 
 async def _ask_group_agent(
@@ -189,7 +192,7 @@ async def _ask_group_agent(
     observed = peek_observed(config, msg.room_key)
     prompt = build_group_prompt(observed, msg)
     turn = await ask_agent(
-        msg.room_key, prompt, config, system=_with_extra(GROUP_SYSTEM_PROMPT, extra_system)
+        msg.room_key, prompt, config, system=_system_for_turn(GROUP_SYSTEM_PROMPT, extra_system)
     )
     # "replied" is the only outcome that folds the background in; the `is None`
     # half is for the type checker only — a "replied" turn always carries text.
@@ -221,7 +224,7 @@ async def _reply_for(
     if msg.is_group:
         return await _ask_group_agent(msg, config, extra_system=extra_system)
     return await ask_agent(
-        msg.room_key, msg.text, config, system=_with_extra(DIRECT_SYSTEM_PROMPT, extra_system)
+        msg.room_key, msg.text, config, system=_system_for_turn(DIRECT_SYSTEM_PROMPT, extra_system)
     )
 
 

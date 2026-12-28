@@ -126,6 +126,16 @@ def _group_msg(
 
 # Also defined in tests/test_warmup.py (same fixture; keep in sync): two
 # pipeline tests here assert that a turn no longer starts a warm-up.
+_TURN_CONTEXT = "（今天的日期表）"
+
+
+@pytest.fixture(autouse=True)
+def _fixed_turn_context() -> Iterator[None]:
+    """Pin the per-turn date table, which would otherwise change every day."""
+    with patch("alice_office_router.core.build_turn_context", return_value=_TURN_CONTEXT):
+        yield
+
+
 @pytest.fixture
 def warmups() -> Iterator[dict[str, asyncio.Task[None]]]:
     """Give each warm-up test a clean warm-up registry.
@@ -177,7 +187,7 @@ async def test_ok_status_returns_only_agent_reply(tmp_path: Path) -> None:
         "test_api_server_key",
         idle_timeout_seconds=120.0,
         max_seconds=3600.0,
-        system=DIRECT_SYSTEM_PROMPT,
+        system=f"{DIRECT_SYSTEM_PROMPT}\n\n{_TURN_CONTEXT}",
     )
     assert texts == ["哈囉，我是 Hermes"]
     # Epoch 0 stays 0 with no trigger — backward compatible with existing sessions.
@@ -484,7 +494,9 @@ async def test_an_unauthorized_speaker_s_turn_warns_the_agent_in_its_system_prom
     ):
         result = await process_inbound(_msg("明天有什麼會"), settings)
 
-    assert calls[0].system == f"{DIRECT_SYSTEM_PROMPT}\n\n{GOOGLE_AUTH_MISSING_HINT}"
+    assert calls[0].system == (
+        f"{DIRECT_SYSTEM_PROMPT}\n\n{_TURN_CONTEXT}\n\n{GOOGLE_AUTH_MISSING_HINT}"
+    )
     # Nothing is blocked and nothing extra is pushed to the room.
     assert result.texts == ["好"]
     # The agent answered without needing Google, so the gate's own verdict stands.
@@ -512,7 +524,9 @@ async def test_an_unauthorized_group_speaker_s_turn_warns_the_agent_too(tmp_path
     ):
         await process_inbound(_group_msg("幫我看行事曆"), settings)
 
-    assert calls[0].system == f"{GROUP_SYSTEM_PROMPT}\n\n{GOOGLE_AUTH_MISSING_HINT}"
+    assert calls[0].system == (
+        f"{GROUP_SYSTEM_PROMPT}\n\n{_TURN_CONTEXT}\n\n{GOOGLE_AUTH_MISSING_HINT}"
+    )
 
 
 async def test_an_authorized_speaker_s_turn_carries_no_auth_hint(tmp_path: Path) -> None:
@@ -533,7 +547,7 @@ async def test_an_authorized_speaker_s_turn_carries_no_auth_hint(tmp_path: Path)
     ):
         await process_inbound(_msg("今天幾號"), settings)
 
-    assert calls[0].system == DIRECT_SYSTEM_PROMPT
+    assert calls[0].system == f"{DIRECT_SYSTEM_PROMPT}\n\n{_TURN_CONTEXT}"
 
 
 async def test_an_unauthorized_turn_that_emits_the_marker_is_recorded_as_auth_link(
@@ -724,7 +738,7 @@ async def test_addressed_group_builds_tagged_prompt_under_system_message(tmp_pat
     assert "[李小華|U2] 早" in prompt
     assert "[王小明|U1] 幫我排會議" in prompt
     assert "[背景結束]" in prompt
-    assert mock_ask.call_args.kwargs["system"] == GROUP_SYSTEM_PROMPT
+    assert mock_ask.call_args.kwargs["system"] == f"{GROUP_SYSTEM_PROMPT}\n\n{_TURN_CONTEXT}"
 
 
 async def test_group_agent_failure_keeps_buffer(tmp_path: Path) -> None:

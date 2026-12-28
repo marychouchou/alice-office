@@ -78,7 +78,7 @@ LINE Platform → POST /webhooks/line（LineAdapter）→ core.process_inbound �
   記錄來源 hash），把 image 內建 skill 複製進來但跳過使用者已改過的——房間可以直接
   編輯 `data/<room_id>/skills/<name>/SKILL.md` 客製化，不會被下次開機蓋掉。
   `src/hermes/skill/` 是這個 repo 自己烤進 image `/opt/hermes/skills/` 的 skill
-  （目前 `alice/runtime-env`，告訴 agent 三個 Python 環境各是誰的），靠同一個 sync
+  （`alice/runtime-env`：三個 Python 環境各是誰的；`alice/calendar-booking`：排會議的步驟），靠同一個 sync
   到達所有房間。image 層放不了 context file（`.hermes.md`／`AGENTS.md`）：gateway 模式
   的 context 目錄是 `TERMINAL_CWD`＝`HOME`＝`/opt/data`，也就是房間自己的資料夾。
 - 這個 repo 只負責 write-once 的初始化：`config.yaml`（`_ensure_config_yaml`）、
@@ -186,6 +186,8 @@ codebase 變大時的結構規則。每一條都是「訊號 → 動作」，看
 | 環境變數與路徑推導 | `config.py` 的 Settings |
 | 新的 agent 能力（工具） | `src/hermes/mcp/<name>/` 或 `src/hermes/plugin/` 的 template，不是 router 的功能 |
 | agent 在每個房間都該知道的環境事實（用哪個 Python、檔案在哪） | `src/hermes/skill/alice/runtime-env/SKILL.md`（烤進 image，見 `Dockerfile.hermes`），不是 config.yaml 也不是 plugin |
+| 每一輪都要讓 agent 知道、而且會隨時間變的事實（今天日期、本週／下週對照表） | `turn_context.py`，疊在 system prompt 最後面；內容以「天」為單位，避免打壞 prompt cache |
+| agent 做某類工作的固定步驟（如排會議） | `src/hermes/skill/alice/<name>/SKILL.md`。**agent 不會自己去翻 skill**，一定要在每輪的 system prompt 點名叫它讀（比照 `turn_context.CALENDAR_SKILL_HINT`） |
 | 官方 bundled skill 需要預裝的 Python 套件 | `src/hermes/runtime/skills-requirements.txt`（→ `/opt/skills/.venv`）；**自家** plugin／MCP 的套件才進 `pyproject.toml`（→ `/opt/tools/.venv`），兩邊不混 |
 
 docker SDK 隔離用最小範例釘死：

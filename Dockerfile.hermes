@@ -207,6 +207,7 @@ RUN which geckodriver firefox node npm tools-python \
     && bash -lc 'python -c "import pymupdf, pymupdf4llm, numpy, sympy, sys; assert sys.prefix == \"/opt/skills/.venv\", sys.prefix" && test "$(command -v pip)" = /opt/skills/.venv/bin/pip' \
     && ! tools-python -c "import pymupdf4llm" 2>/dev/null \
     && test -f /opt/hermes/skills/alice/runtime-env/SKILL.md \
+    && test -f /opt/hermes/skills/alice/calendar-booking/SKILL.md \
     && test -d /opt/node_modules/@modelcontextprotocol/sdk \
     && test -d /opt/node_modules/zod \
     && test -d /opt/node_modules/@cocal/google-calendar-mcp \
