@@ -39,7 +39,7 @@ from alice_office_router.config import Settings
 from alice_office_router.container_manager import refresh_google_mount
 from alice_office_router.conversation_log import Outcome, TurnEnvelope
 from alice_office_router.file_links import publish_file_links
-from alice_office_router.google_oauth import check_google_authorization
+from alice_office_router.google_oauth import check_google_authorization, refresh_member_token
 from alice_office_router.google_tokens import member_key_for, select_member_tokens
 from alice_office_router.group_context import (
     DIRECT_SYSTEM_PROMPT,
@@ -280,6 +280,11 @@ async def _take_turn(msg: InboundMessage, config: Settings) -> RouteResult:
         # container_manager.refresh_google_mount. Still inside the room lock,
         # still before the agent turn — the MCPs must not read it in between.
         await asyncio.to_thread(refresh_google_mount, msg.room_key)
+
+    # Same window, same reason: renew the token now, because nothing inside the
+    # room can once the turn is running. Before the gate, so a refresh token
+    # Google has revoked is already reported as "unauthorized" below.
+    await refresh_member_token(config, msg.room_key, member)
 
     # Never blocks a message since 2026-09-18. It reports two things instead:
     # "your token predates the Drive scope" rides ahead of the reply, and

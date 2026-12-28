@@ -286,6 +286,11 @@ data/<room_id>/google/
    `auth_links.publish_auth_links` 會把它換成**這位發話者自己**的授權連結
    （`docs/google-auth-per-member-plan.md` §3.3）。
 
+上面第 2、3 步現在是備援：router 每一輪進 agent 前會先跑
+`google_oauth.refresh_member_token`，把剩不到 30 分鐘的 token 換新（原因見
+`docs/troubleshooting.md`「calendar 用一陣子後突然 `401 unauthorized_client`」），
+MCP 正常情況下拿到的都是還有效的 token。
+
 `google-calendar` MCP（npm 套件）走自己的 refresh 邏輯，但透過
 `GOOGLE_CALENDAR_MCP_TOKEN_PATH` 指到同一份 `tokens.json`、用同一個 `account_key`，
 所以同一個房間內的三個 MCP 及 router 讀寫的是同一份路徑，靠檔案系統本身序列化，
@@ -317,4 +322,4 @@ data/<room_id>/google/
    seed，2026-09-18 之前建立的房間手上還是舊版（沒有 marker 錯誤文字），要嘛靠
    system prompt 那條規則（立即生效）撐著，要嘛照 `docs/troubleshooting.md`
    「Google 授權相關」節手動把新版複製過去並重建容器。
-5. 風險觀察點：calendar MCP 用 installed client 去 refresh web client 發的 token（pack 原設計即如此），若 refresh 失敗，gmail/drive 的 token_manager 會維持 tokens.json 新鮮度
+5. 風險觀察點：calendar MCP 用 installed client 去 refresh web client 發的 token（pack 原設計即如此），這個 refresh 實際上一定失敗（`unauthorized_client`），所以 token 由 router 在每輪開始前更新

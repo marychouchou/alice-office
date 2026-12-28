@@ -17,8 +17,15 @@ from alice_office_router.google_oauth import (
     account_key,
     auth_url_for,
     check_google_authorization,
+    refresh_member_token,
     set_on_authorized,
 )
+from alice_office_router.google_tokens import (
+    REQUIRED_SCOPES,
+    load_member_tokens,
+    save_member_tokens,
+)
+from alice_office_router.room_seed import ensure_google_seed
 
 TEST_SECRET = "test_channel_secret"
 TEST_TOKEN = "test_channel_access_token"
@@ -540,6 +547,137 @@ class TestCheckGoogleAuthorization:
             "unauthorized",
             None,
         )
+
+
+# ---------------------------------------------------------------------------
+# refresh_member_token
+# ---------------------------------------------------------------------------
+
+_MINUTE_MS = 60 * 1000
+
+
+class TestRefreshMemberToken:
+    """The room's own MCPs cannot renew a token, so the router does it before each turn."""
+
+    ROOM = "U_ROOM_ABC"
+    MEMBER = "u_speaker"
+
+    def _seed(self, tmp_path: Path, *, minutes_left: float, refresh: str = "r-old") -> Settings:
+        """Store one member token with the given lifetime left."""
+        settings = _enabled_settings(tmp_path)
+        ensure_google_seed(self.ROOM, settings)
+        self._save(settings, minutes_left=minutes_left, refresh=refresh)
+        return settings
+
+    def _save(self, settings: Settings, *, minutes_left: float, refresh: str) -> None:
+        entry: dict[str, object] = {
+            "access_token": "a-old",
+            "refresh_token": refresh,
+            "expiry_date": int(_now_ms() + minutes_left * _MINUTE_MS),
+            "token_type": "Bearer",
+            "scope": " ".join(REQUIRED_SCOPES),
+        }
+        save_member_tokens(settings, self.ROOM, self.MEMBER, {"u_room_abc": entry})
+
+    def _stored(self, settings: Settings) -> dict[str, object]:
+        return load_member_tokens(settings, self.ROOM, self.MEMBER)["u_room_abc"]
+
+    def _google(self, body: object) -> AsyncMock:
+        """Build a stand-in for httpx.AsyncClient.post answering with `body`."""
+        response = MagicMock()
+        response.json.return_value = body
+        return AsyncMock(return_value=response)
+
+    async def test_an_expired_token_is_renewed_with_the_web_client_that_issued_it(
+        self, tmp_path: Path
+    ) -> None:
+        settings = self._seed(tmp_path, minutes_left=-60)
+        post = self._google({"access_token": "a-new", "expires_in": 3600})
+
+        with patch.object(httpx.AsyncClient, "post", new=post):
+            await refresh_member_token(settings, self.ROOM, self.MEMBER)
+
+        sent = post.call_args.kwargs["data"]
+        assert sent["grant_type"] == "refresh_token"
+        assert sent["refresh_token"] == "r-old"
+        assert sent["client_id"] == "test-client-id"
+        stored = self._stored(settings)
+        assert stored["access_token"] == "a-new"
+        assert float(str(stored["expiry_date"])) > _now_ms() + 55 * _MINUTE_MS
+        # Google omits these from a refresh response; losing either would force
+        # the user through the consent screen again.
+        assert stored["refresh_token"] == "r-old"
+        assert stored["scope"] == " ".join(REQUIRED_SCOPES)
+
+    @pytest.mark.parametrize(("minutes_left", "expected_calls"), [(29, 1), (31, 0)])
+    async def test_only_a_token_about_to_expire_costs_a_request(
+        self, tmp_path: Path, minutes_left: float, expected_calls: int
+    ) -> None:
+        settings = self._seed(tmp_path, minutes_left=minutes_left)
+        post = self._google({"access_token": "a-new", "expires_in": 3600})
+
+        with patch.object(httpx.AsyncClient, "post", new=post):
+            await refresh_member_token(settings, self.ROOM, self.MEMBER)
+
+        assert post.await_count == expected_calls
+
+    async def test_a_revoked_grant_makes_the_gate_ask_for_authorization(
+        self, tmp_path: Path
+    ) -> None:
+        settings = self._seed(tmp_path, minutes_left=-60)
+        post = self._google({"error": "invalid_grant"})
+
+        with patch.object(httpx.AsyncClient, "post", new=post):
+            await refresh_member_token(settings, self.ROOM, self.MEMBER)
+
+        status, _ = check_google_authorization(self.ROOM, self.MEMBER, settings)
+        assert status == "unauthorized"
+
+    @pytest.mark.parametrize(
+        "post",
+        [
+            AsyncMock(side_effect=httpx.ConnectTimeout("slow")),
+            AsyncMock(return_value=MagicMock(json=MagicMock(side_effect=ValueError("html")))),
+            AsyncMock(
+                return_value=MagicMock(json=MagicMock(return_value={"error": "server_error"}))
+            ),
+        ],
+        ids=["unreachable", "not-json", "refused"],
+    )
+    async def test_a_passing_failure_leaves_the_stored_token_alone(
+        self, tmp_path: Path, post: AsyncMock
+    ) -> None:
+        settings = self._seed(tmp_path, minutes_left=5)
+        before = self._stored(settings)
+
+        with patch.object(httpx.AsyncClient, "post", new=post):
+            await refresh_member_token(settings, self.ROOM, self.MEMBER)
+
+        assert self._stored(settings) == before
+
+    async def test_a_reauthorization_that_lands_mid_refresh_wins(self, tmp_path: Path) -> None:
+        """The OAuth callback does not take the room lock, so it can overlap a refresh."""
+        settings = self._seed(tmp_path, minutes_left=-60)
+
+        async def _post(*_args: object, **_kwargs: object) -> MagicMock:
+            self._save(settings, minutes_left=60, refresh="r-reauthorized")
+            return MagicMock(json=MagicMock(return_value={"access_token": "a-stale"}))
+
+        with patch.object(httpx.AsyncClient, "post", new=_post):
+            await refresh_member_token(settings, self.ROOM, self.MEMBER)
+
+        assert self._stored(settings)["refresh_token"] == "r-reauthorized"
+        assert self._stored(settings)["access_token"] == "a-old"
+
+    @pytest.mark.parametrize("member", [None, "u_never_authorized"])
+    async def test_nobody_to_refresh_is_a_no_op(self, tmp_path: Path, member: str | None) -> None:
+        settings = self._seed(tmp_path, minutes_left=-60)
+        post = self._google({})
+
+        with patch.object(httpx.AsyncClient, "post", new=post):
+            await refresh_member_token(settings, self.ROOM, member)
+
+        post.assert_not_awaited()
 
 
 def _now_ms() -> float:

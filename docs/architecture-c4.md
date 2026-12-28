@@ -183,7 +183,7 @@ flowchart TB
     warmup["<b>warmup</b><br/>[Component: Python 模組]<br/><i>warm_room：LINE follow／join 觸發的背景暖機——<br/>建容器＋跑一輪丟棄用暖機探針，探針跑完即刪 session，<br/>per-room 去重、shutdown 時 cancel</i>"]:::comp
     group_ctx["<b>group_context</b><br/>[Component: Python 模組]<br/><i>observed buffer 讀寫／裁剪、組 tagged<br/>［名稱|ID］prompt、silence token 判斷（NO_REPLY 等）</i>"]:::comp
     sess_hyg["<b>session_hygiene</b><br/>[Component: Python 模組]<br/><i>check_reset_command／reset_session：手動重置（不帶交接）｜<br/>begin_turn／complete_turn：閒置與 token 門檻判斷、<br/>epoch 輪替、水位 CAS｜HANDOFF_PROMPT／build_turn_text：<br/>交接文字（HTTP 由 agent_turn 發）｜衍生 X-Hermes-Session-Id</i>"]:::comp
-    oauth["<b>google_oauth</b><br/>[Component: FastAPI router + httpx]<br/><i>member 化的 /oauth/start、/oauth/callback；<br/>check_google_authorization 只剩 notice／ok；<br/>callback 存完 token 後觸發 on_authorized hook</i>"]:::comp
+    oauth["<b>google_oauth</b><br/>[Component: FastAPI router + httpx]<br/><i>member 化的 /oauth/start、/oauth/callback；<br/>check_google_authorization 只剩 notice／ok；<br/>refresh_member_token：每輪前更新快過期的 token；<br/>callback 存完 token 後觸發 on_authorized hook</i>"]:::comp
     gtok["<b>google_tokens</b><br/>[Component: Python 模組]<br/><i>member_key_for：算出這一輪該用誰的帳號；<br/>select_member_tokens：把 tokens.json 換成該成員的<br/>相對 symlink（room lock 內、回合之間，原子替換）；<br/>成員檔讀寫、既有房間的 legacy 遷移</i>"]:::comp
     alinks["<b>auth_links</b><br/>[Component: Python 模組]<br/><i>publish_auth_links：把回覆裡的 google-auth://request<br/>marker 換成這一輪發話者自己的授權連結，<br/>暫存觸發訊息到 pending_auth/&lt;member_key&gt;.json<br/>供授權後重跑（鏡射 file_links）</i>"]:::comp
     cm["<b>container_manager</b><br/>[Component: Python 模組 + docker SDK]<br/><i>get_or_create_container：docker 生命週期＋<br/>config.yaml 渲染；呼叫 room_seed 完成房間初始化</i>"]:::comp

@@ -370,11 +370,18 @@ client）給 `@cocal/google-calendar-mcp` 用。Google 對 installed client 的
 refresh grant 會回 `401 unauthorized_client`，同一份 refresh token 換成 web
 client 就換得到——也就是說 **calendar MCP 自己刷不動 token**。
 
-實際效果：access token 還活著的時候 calendar 一切正常；過期之後就要靠
-gmail／drive（web 憑證）刷新後寫回同一份成員檔，或是那位成員重新授權一次，
-calendar 才會恢復。所以「只有 calendar 壞掉」時先看
-`members/<member_key>.json` 的 `expiry_date`，再讓那位成員重跑一次授權
-（`scripts/google_reauth.py <room_id> --member <member_key>`），不用去動 calendar MCP。
+Linux 主機上 gmail／drive 也救不了它：成員檔是 router（root）寫的 0644，MCP 以
+uid 10000 執行，刷新成功也寫不回去（macOS 的 Docker Desktop 看不出這個問題）。
+
+所以刷新由 router 負責：每一輪進 agent 之前，`google_oauth.refresh_member_token` 會把
+剩不到 30 分鐘的 token 用 Web 憑證換新。還是遇到 `unauthorized_client` 時，看 router log：
+
+- `Refreshed Google token for room […]`：有換成功，問題在別的地方。
+- `Google refresh token is no longer valid`：Google 回 `invalid_grant`（使用者撤銷授權、
+  改密碼等），下一輪會自動請那位成員重新授權。
+- `Google token refresh failed`／`Google refused to refresh`：連不到 Google 或憑證設定有誤。
+- 三種都沒有：那一輪不是從 router 進來的。Hermes 自己觸發的執行（例如 cron）不經過
+  router，token 過期時仍會失敗，這是已知限制。
 
 **同一個 key 剛換人，查行事曆卻查到前一個人的（calendar MCP 5 分鐘快取）**
 

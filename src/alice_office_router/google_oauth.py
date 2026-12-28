@@ -75,6 +75,21 @@ GOOGLE_AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth"
 # Google endpoint would block the OAuth callback indefinitely.
 _TOKEN_EXCHANGE_TIMEOUT_SECONDS = 30.0
 
+# Same endpoint, but a refresh runs in front of a chat turn with the room's
+# lock held, so it gets a much shorter leash: giving up just leaves the turn
+# where it would have been without a refresh.
+_TOKEN_REFRESH_TIMEOUT_SECONDS = 10.0
+
+# Refresh once a token has less than this left. Nothing inside the room can
+# renew it mid-turn (see refresh_member_token), so it has to outlast the turn;
+# half an hour is well past the longest ones seen (about ten minutes). Google
+# issues one-hour tokens, so this costs one refresh per half hour of chatting.
+_REFRESH_MARGIN_MS = 30 * 60 * 1000
+
+# Google's verdict that a refresh token itself is dead (revoked, expired,
+# password changed) — the only failure that retrying can never fix.
+_INVALID_GRANT = "invalid_grant"
+
 
 class _TokenResponse(BaseModel):
     """Minimal view of Google's OAuth token endpoint JSON response."""
@@ -85,6 +100,7 @@ class _TokenResponse(BaseModel):
     refresh_token: str | None = None
     expires_in: int | None = None
     scope: str | None = None
+    error: str | None = None
 
 
 # Scopes requested during the interactive OAuth consent flow.
@@ -250,6 +266,30 @@ async def oauth_start(
     return RedirectResponse(url=f"{GOOGLE_AUTH_URL}?{query}", status_code=302)
 
 
+async def _request_token(
+    config: Settings, data: dict[str, str], *, timeout_seconds: float
+) -> _TokenResponse:
+    """POST one grant to Google's token endpoint.
+
+    Args:
+        config: Application settings (for the token endpoint, which local e2e
+            runs redirect to a stub).
+        data: The grant's form fields.
+        timeout_seconds: How long to wait before giving up.
+
+    Returns:
+        The parsed response. A refused grant is not an exception: it comes
+        back with `error` set and no `access_token`.
+
+    Raises:
+        httpx.HTTPError: If the endpoint could not be reached in time.
+        ValueError: If the response body is not the expected JSON.
+    """
+    async with httpx.AsyncClient(timeout=timeout_seconds) as client:
+        response = await client.post(config.GOOGLE_TOKEN_URL, data=data)
+        return _TokenResponse.model_validate(response.json())
+
+
 async def _exchange_code_for_token(
     code: str, config: Settings, client_id: str, client_secret: str
 ) -> _TokenResponse:
@@ -265,18 +305,17 @@ async def _exchange_code_for_token(
     Returns:
         Google's parsed token endpoint response.
     """
-    async with httpx.AsyncClient(timeout=_TOKEN_EXCHANGE_TIMEOUT_SECONDS) as client:
-        response = await client.post(
-            config.GOOGLE_TOKEN_URL,
-            data={
-                "code": code,
-                "client_id": client_id,
-                "client_secret": client_secret,
-                "redirect_uri": f"{config.PUBLIC_BASE_URL}/oauth/callback",
-                "grant_type": "authorization_code",
-            },
-        )
-        return _TokenResponse.model_validate(response.json())
+    return await _request_token(
+        config,
+        {
+            "code": code,
+            "client_id": client_id,
+            "client_secret": client_secret,
+            "redirect_uri": f"{config.PUBLIC_BASE_URL}/oauth/callback",
+            "grant_type": "authorization_code",
+        },
+        timeout_seconds=_TOKEN_EXCHANGE_TIMEOUT_SECONDS,
+    )
 
 
 @oauth_router.get("/oauth/callback")
@@ -393,6 +432,120 @@ def _store_token(
         "token_type": "Bearer",
         "scope": token_response.scope or " ".join(SCOPES),
     }
+    save_member_tokens(config, room_id, member_key, tokens)
+
+
+def _needs_refresh(entry: dict[str, object] | None) -> bool:
+    """Tell whether a stored token is both close to expiring and renewable.
+
+    Args:
+        entry: One account's token data, or None when there is none.
+
+    Returns:
+        True when the token has less than _REFRESH_MARGIN_MS left and carries
+        a refresh token to renew it with.
+    """
+    if entry is None or not entry.get("refresh_token"):
+        return False
+    expiry = float(entry.get("expiry_date", 0))  # type: ignore[arg-type]
+    return expiry - time.time() * 1000 < _REFRESH_MARGIN_MS
+
+
+async def refresh_member_token(config: Settings, room_id: str, member_key: str | None) -> None:
+    """Renew one member's access token before their turn, if it is running out.
+
+    The router has to do this because nothing inside the room can. The
+    calendar MCP only accepts an "installed" OAuth client, which is not the
+    Web client that issued the token, so Google answers its refresh with
+    `unauthorized_client`; gmail/drive do try the Web client, but run as uid
+    10000 and cannot write the renewed token back to the router-owned file.
+    Before this, every authorization silently died after an hour (SIT, Dec
+    2026: 17 of one user's 168 turns were spent re-authorizing).
+
+    Best-effort: any failure is logged and leaves the turn exactly where it
+    was, so an unreachable Google never costs the user a reply. The one
+    permanent failure, `invalid_grant`, drops the dead refresh token, which is
+    what makes check_member_token report the member as "missing" from the
+    moment the access token expires — and so hands them a fresh link.
+
+    Args:
+        config: Application settings.
+        room_id: Raw LINE room/user/group id (original case).
+        member_key: The speaker's account key, or None for an unidentified
+            group speaker, who has no token to renew.
+    """
+    if member_key is None or not config.google_oauth_enabled:
+        return
+    account = account_key(room_id)
+    try:
+        entry = load_member_tokens(config, room_id, member_key).get(account)
+        if entry is None or not _needs_refresh(entry):
+            return
+        client_id, client_secret = _load_web_credentials(config, room_id)
+        refresh_token = str(entry["refresh_token"])
+        response = await _request_token(
+            config,
+            {
+                "client_id": client_id,
+                "client_secret": client_secret,
+                "refresh_token": refresh_token,
+                "grant_type": "refresh_token",
+            },
+            timeout_seconds=_TOKEN_REFRESH_TIMEOUT_SECONDS,
+        )
+        _apply_refresh(config, room_id, member_key, refresh_token, response)
+    except (httpx.HTTPError, HTTPException, OSError, ValueError, TypeError) as exc:
+        # The type only: a validation error's text can quote the token body.
+        logger.error(
+            f"Google token refresh failed for room [{room_id}] member [{member_key}]: "
+            f"{type(exc).__name__}"
+        )
+
+
+def _apply_refresh(
+    config: Settings,
+    room_id: str,
+    member_key: str,
+    refresh_token: str,
+    response: _TokenResponse,
+) -> None:
+    """Store what Google answered to a refresh request.
+
+    Re-reads the file instead of writing back what the caller loaded: the
+    OAuth callback does not take the room's turn lock, so the member may have
+    re-authorized while the request was in flight, and that newer token must
+    win. There is no await between this read and the write.
+
+    Args:
+        config: Application settings.
+        room_id: Raw LINE room/user/group id (original case).
+        member_key: Whose token file to update.
+        refresh_token: The refresh token the request was made with.
+        response: Google's answer.
+    """
+    account = account_key(room_id)
+    tokens = load_member_tokens(config, room_id, member_key)
+    entry = tokens.get(account)
+    if entry is None or entry.get("refresh_token") != refresh_token:
+        return
+    if response.access_token is not None:
+        entry["access_token"] = response.access_token
+        entry["expiry_date"] = int(time.time() * 1000) + (response.expires_in or 0) * 1000
+        # Google normally keeps the same refresh token and omits it here.
+        entry["refresh_token"] = response.refresh_token or refresh_token
+        logger.info(f"Refreshed Google token for room [{room_id}] member [{member_key}]")
+    elif response.error == _INVALID_GRANT:
+        entry["refresh_token"] = ""
+        logger.warning(
+            f"Google refresh token is no longer valid for room [{room_id}] member "
+            f"[{member_key}]; they will be asked to authorize again"
+        )
+    else:
+        logger.error(
+            f"Google refused to refresh the token for room [{room_id}] member "
+            f"[{member_key}]: {response.error}"
+        )
+        return
     save_member_tokens(config, room_id, member_key, tokens)
 
 

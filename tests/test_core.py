@@ -251,6 +251,34 @@ async def test_token_symlink_is_swapped_to_the_speaker_before_the_gate(tmp_path:
     assert order == ["select", "gate"]
 
 
+async def test_the_speaker_s_token_is_refreshed_before_the_gate_reads_it(tmp_path: Path) -> None:
+    """A refresh token Google has revoked must already show up in this turn's gate verdict."""
+    from alice_office_router.core import process_inbound
+
+    order: list[str] = []
+
+    async def _refresh(_config: Settings, room_id: str, member_key: str | None) -> None:
+        order.append(f"refresh {room_id} {member_key}")
+
+    def _gate(*_args: object) -> tuple[str, None]:
+        order.append("gate")
+        return ("ok", None)
+
+    with (
+        patch("alice_office_router.core.select_member_tokens", return_value=False),
+        patch("alice_office_router.core.refresh_member_token", new=_refresh),
+        patch("alice_office_router.core.check_google_authorization", side_effect=_gate),
+        patch("alice_office_router.agent_turn.get_or_create_container", return_value="http://h"),
+        patch(
+            "alice_office_router.agent_turn.ask_hermes_agent",
+            new=AsyncMock(return_value=AgentReply(text="好")),
+        ),
+    ):
+        await process_inbound(_group_msg(sender_id="U1"), _settings(DATA_DIR=tmp_path))
+
+    assert order == ["refresh line_C1 u1", "gate"]
+
+
 async def test_a_real_symlink_swap_nudges_the_container_s_google_mount(tmp_path: Path) -> None:
     """Docker Desktop leaves the replaced symlink at EINVAL until the mount is opendir()ed.
 

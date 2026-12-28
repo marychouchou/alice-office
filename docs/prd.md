@@ -273,6 +273,9 @@ flowchart TD
   Google 就直接放 marker、不要呼叫工具——不必等某個 Google 工具用不可控的措辭失敗才觸發
   （第三方 calendar MCP 的「tokens are no longer valid」就曾讓 agent 回「請在設定裡重新授權」
   而沒放 marker，使用者因此拿不到連結）。
+- **授權一次就持續有效**：router 在每一輪進 agent 前，把剩不到 30 分鐘的 access token
+  用 refresh token 換新（`google_oauth.refresh_member_token`），使用者不會因為 Google 的
+  一小時效期而被要求重新授權。只有 refresh token 本身失效（使用者撤銷等）才會再要一次連結。
 - **notice 仍然存在**：token 有效但當初授權時還沒要求 Drive scope（舊授權）→ 照常
   呼叫 agent，並多推播一則重新授權提示（calendar／gmail 仍可用）；對應
   `gate_status="notice"`。
