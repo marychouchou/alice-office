@@ -26,20 +26,29 @@ TAIPEI = timezone(timedelta(hours=8))
 
 _WEEKDAYS = "一二三四五六日"
 
+# The skill holds the full procedure; the rules repeated here are the ones whose
+# violation did the damage, for the turns where the agent skips it anyway —
+# which it does when a handoff summary already looks like enough to go on.
 CALENDAR_SKILL_HINT = (
-    "【行事曆】要建立、移動、修改或刪除行事曆活動（包括訂會議室）時，"
-    "先呼叫 skill_view(name='calendar-booking')，再照它的步驟做；這段對話已經讀過就不用重讀。"
+    "【行事曆】要建立、移動、修改或刪除行事曆活動（包括訂會議室）時，如果這段對話還沒讀過"
+    "排會議的 skill，第一個工具呼叫必須是 skill_view(name='calendar-booking')，再照它的步驟做。"
+    "交接摘要或記憶裡已經有會議室規則和行事曆 ID，也一樣要先讀。"
+    "會議室有自己的預約行事曆時，會議建在那裡，不是個人行事曆；"
+    "建立之前先查每一天的衝突，建完用 list_events 查一次再回報。"
 )
 
 
-def _day(day: date) -> str:
-    """Format one day as an ISO date with its weekday, e.g. 2026-12-28（一）."""
-    return f"{day.isoformat()}（{_WEEKDAYS[day.weekday()]}）"
+def _week(label: str, monday: date) -> str:
+    """List a week's days keyed by what a user calls them, e.g. 下週三＝2027-01-06.
 
-
-def _week(monday: date) -> str:
-    """Format the seven days starting at a Monday, separated by 、."""
-    return "、".join(_day(monday + timedelta(days=offset)) for offset in range(7))
+    The phrase comes first because the agent has to look it up. With the date
+    first — 2027-01-06（三） — it was seen landing one entry off and moving
+    Thursday's meeting when asked for Wednesday's.
+    """
+    return "、".join(
+        f"{label}{weekday}＝{(monday + timedelta(days=offset)).isoformat()}"
+        for offset, weekday in enumerate(_WEEKDAYS)
+    )
 
 
 def build_turn_context(now: datetime) -> str:
@@ -55,9 +64,9 @@ def build_turn_context(now: datetime) -> str:
     today = now.astimezone(TAIPEI).date()
     monday = today - timedelta(days=today.weekday())
     return (
-        f"【日期】今天是 {_day(today)}，台灣時間。\n"
-        f"本週：{_week(monday)}\n"
-        f"下週：{_week(monday + timedelta(days=7))}\n"
+        f"【日期】今天是 {today.isoformat()}（週{_WEEKDAYS[today.weekday()]}），台灣時間。\n"
+        f"{_week('本週', monday)}\n"
+        f"{_week('下週', monday + timedelta(days=7))}\n"
         "「今天」「這週」「下週二」這類說法一律查上面的表，年份也照表上的寫。"
         "先前對話或交接摘要裡的日期可能已經過期，不能拿來推算今天。\n"
         f"{CALENDAR_SKILL_HINT}"

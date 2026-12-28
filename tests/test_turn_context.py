@@ -12,25 +12,25 @@ def test_lists_this_week_and_next_week_with_full_years_across_new_year() -> None
     """The week a user calls "next week" in late December is in another year."""
     text = build_turn_context(datetime(2026, 12, 28, 6, 0, tzinfo=UTC))
 
-    assert "今天是 2026-12-28（一）" in text
-    assert "本週：2026-12-28（一）、2026-12-29（二）" in text
-    assert "下週：2027-01-04（一）、2027-01-05（二）" in text
-    assert "2027-01-10（日）" in text
+    assert "今天是 2026-12-28（週一）" in text
+    assert "本週一＝2026-12-28、本週二＝2026-12-29" in text
+    assert "下週一＝2027-01-04、下週二＝2027-01-05、下週三＝2027-01-06" in text
+    assert "下週日＝2027-01-10" in text
 
 
 def test_uses_the_taipei_day_not_the_utc_one() -> None:
     """16:30 UTC on Sunday is already Monday in Taipei, which also moves the week."""
     text = build_turn_context(datetime(2026, 12, 27, 16, 30, tzinfo=UTC))
 
-    assert "今天是 2026-12-28（一）" in text
-    assert "本週：2026-12-28（一）" in text
+    assert "今天是 2026-12-28（週一）" in text
+    assert "本週一＝2026-12-28" in text
 
 
 def test_sunday_belongs_to_the_week_that_is_ending() -> None:
     text = build_turn_context(datetime(2026, 12, 27, 4, 0, tzinfo=UTC))
 
-    assert "本週：2026-12-21（一）" in text
-    assert "下週：2026-12-28（一）" in text
+    assert "本週一＝2026-12-21" in text
+    assert "下週一＝2026-12-28" in text
 
 
 def test_is_identical_all_day_so_the_prompt_prefix_stays_cached() -> None:
