@@ -261,6 +261,14 @@ def judge_day(
         if problems:
             return "有問題", f"有問題：已在 {places}，但{'，'.join(problems)}", None
         return "已經有", f"已經有，在 {places}", None
+    similar = [
+        f"{room.label} {e.start:%H:%M}-{e.end:%H:%M}「{e.title}」"
+        for room in rooms
+        for e in booked[room.label]
+        if e.start.date() == slot[0].date() and is_similar(e.title, title)
+    ]
+    if similar:
+        return "有問題", f"有問題：當天已有 {'、'.join(similar)}，先問使用者", None
     if slot[0].date() in holidays:
         return "國定假日", f"不排，國定假日 {holidays[slot[0].date()]}", None
     taken: list[str] = []
@@ -270,6 +278,12 @@ def judge_day(
             return "要建立", f"→ {room.label}{note}", room
         taken.append(room.label)
     return "全滿", f"全滿（{'、'.join(taken)} 都有衝突），先不排，問使用者", None
+
+
+def is_similar(one: str, other: str) -> bool:
+    """Whether two titles look like one meeting, e.g. (RD) daily meeting and RD daily meeting."""
+    a, b = ("".join(c for c in t.casefold() if c.isalnum()) for t in (one, other))
+    return bool(a and b) and (a in b or b in a)
 
 
 def parse_slot(value: str) -> tuple[time, time]:

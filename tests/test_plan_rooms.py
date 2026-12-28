@@ -177,3 +177,16 @@ def test_an_unknown_room_lists_the_candidates(run: Callable[..., tuple[int, str]
     assert code == 1
     assert "「特大」找不到預約行事曆" in out
     assert "會議室(小)(3)預約" in out
+
+
+@pytest.mark.parametrize(
+    ("title", "start", "end"),
+    [("(Daily)", "10:30", "11:30"), ("RD daily", "10:30", "11:30"), ("daily", "11:00", "12:00")],
+)
+def test_the_same_meeting_under_another_name_or_time_is_not_booked_twice(
+    run: Callable[..., tuple[int, str]], title: str, start: str, end: str
+) -> None:
+    out = run({LARGE: [_event("2027-03-02", start, end, title)]}, "2027-03-02", "2027-03-02")[1]
+
+    assert f"有問題：當天已有 大 {start}-{end}「{title}」" in out
+    assert "create_events" not in out
