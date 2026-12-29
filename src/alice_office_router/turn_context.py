@@ -36,12 +36,13 @@ _WEEKDAYS = "一二三四五六日"
 CALENDAR_SKILL_HINT = (
     "【行事曆】要建立、移動、修改、刪除會議，或訂會議室、邀請人參加會議時，如果這段對話還沒讀過"
     "排會議的 skill，第一個工具呼叫必須是 skill_view(name='calendar-booking')，再照它的步驟做。"
+    "「下週三」這類說法照原話填給它的小程式換算，不要自己換成日期。"
     "交接摘要或記憶裡已經有會議室規則和行事曆 ID，也一樣要先讀。"
     "會議室有自己的預約行事曆時，會議建在那裡，不是個人行事曆；"
     "建立之前先查每一天的衝突，建完再查一次才回報。\n"
     "唯一的例外是使用者只問「有什麼會議」、不要求任何變更：這時不用讀 skill，直接用 terminal 執行 "
     "python /opt/data/skills/alice/calendar-booking/scripts/list_meetings.py"
-    " --from YYYY-MM-DD --to YYYY-MM-DD（只問一天就填一樣的日期），"
+    " --from 明天 --to 明天（填使用者說的那天，例如 今天、本週一、下週五，程式會換成日期；也可以填 YYYY-MM-DD），"
     "它會一次查完個人和所有會議室的行事曆，照輸出回答即可。顯示「失敗」是沒查到，不是沒有會議。"
 )
 
@@ -59,6 +60,20 @@ def _week(label: str, monday: date) -> str:
     )
 
 
+def _near_days(today: date) -> str:
+    """List the days people name by distance, e.g. 明天＝2026-12-30（週三）.
+
+    Not redundant with the week tables: asked about 明天 with only those, the
+    agent answered for a day up to a week away in 3 of 10 runs.
+    """
+    days = ((-1, "昨天"), (0, "今天"), (1, "明天"), (2, "後天"))
+    return "、".join(
+        f"{label}＝{day.isoformat()}（週{_WEEKDAYS[day.weekday()]}）"
+        for offset, label in days
+        for day in (today + timedelta(days=offset),)
+    )
+
+
 def build_turn_context(now: datetime) -> str:
     """Build the date table and calendar pointer appended to every agent turn.
 
@@ -73,9 +88,10 @@ def build_turn_context(now: datetime) -> str:
     monday = today - timedelta(days=today.weekday())
     return (
         f"【日期】今天是 {today.isoformat()}（週{_WEEKDAYS[today.weekday()]}），台灣時間。\n"
+        f"{_near_days(today)}\n"
         f"{_week('本週', monday)}\n"
         f"{_week('下週', monday + timedelta(days=7))}\n"
-        "「今天」「這週」「下週二」這類說法一律查上面的表，年份也照表上的寫。"
+        "「明天」「這週」「下週二」這類說法一律查上面的表，年份也照表上的寫。"
         "先前對話或交接摘要裡的日期可能已經過期，不能拿來推算今天。\n"
         f"{CALENDAR_SKILL_HINT}"
     )

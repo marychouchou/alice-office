@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 import urllib.error
 import urllib.parse
@@ -286,6 +287,36 @@ def is_similar(one: str, other: str) -> bool:
     return bool(a and b) and (a in b or b in a)
 
 
+def today() -> date:
+    """Today in Taipei; the container clock runs in UTC."""
+    return datetime.now(TAIPEI).date()
+
+
+def parse_day(value: str) -> date:
+    """Read YYYY-MM-DD, or a day the way the user says it: 明天, 本週五, 下週三.
+
+    The agent passes the user's words through. Left to convert them itself it
+    sometimes took the next day over, even with a date table in front of it, and
+    then moved or booked the wrong day's meeting.
+    """
+    word = value.strip().replace("星期", "週").replace("禮拜", "週").replace("周", "週")
+    near = {"昨天": -1, "今天": 0, "明天": 1, "後天": 2}
+    if word in near:
+        return today() + timedelta(days=near[word])
+    if match := re.fullmatch(r"(本|這|上|下+)個?週([一二三四五六日天])", word):
+        which, weekday = match.groups()
+        weeks = {"本": 0, "這": 0, "上": -1}.get(which, len(which))
+        monday = today() - timedelta(days=today().weekday())
+        offset = WEEKDAYS.index(weekday.replace("天", "日"))
+        return monday + timedelta(weeks=weeks, days=offset)
+    try:
+        return date.fromisoformat(word)
+    except ValueError:
+        raise argparse.ArgumentTypeError(
+            f"看不懂日期「{value}」，請寫 2027-01-06、明天、本週五或下週三這種格式"
+        ) from None
+
+
 def parse_slot(value: str) -> tuple[time, time]:
     """Parse 10:30-11:30."""
     start, end = (time.fromisoformat(part.strip()) for part in value.split("-"))
@@ -297,8 +328,8 @@ def parse_slot(value: str) -> tuple[time, time]:
 def main(argv: Sequence[str] | None = None) -> int:
     """Run the command line."""
     parser = argparse.ArgumentParser(description="算出每一天該用哪間會議室（只查詢，不建立）")
-    parser.add_argument("--from", dest="start", type=date.fromisoformat, required=True)
-    parser.add_argument("--to", dest="end", type=date.fromisoformat, required=True)
+    parser.add_argument("--from", dest="start", type=parse_day, required=True)
+    parser.add_argument("--to", dest="end", type=parse_day, required=True)
     parser.add_argument("--time", type=parse_slot, required=True, help="10:30-11:30")
     parser.add_argument("--title", required=True, help="會議名稱，一字不差")
     parser.add_argument("--rooms", nargs="+", required=True, help="照優先順序，例如 小 中 大")

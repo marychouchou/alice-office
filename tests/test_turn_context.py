@@ -46,3 +46,10 @@ def test_the_skill_it_points_at_exists_under_that_name() -> None:
 
     assert "skill_view(name='calendar-booking')" in CALENDAR_SKILL_HINT
     assert "\nname: calendar-booking\n" in skill.read_text(encoding="utf-8")
+
+
+def test_tomorrow_is_spelled_out_across_a_year_boundary() -> None:
+    text = build_turn_context(datetime(2026, 12, 31, 1, 0, tzinfo=UTC))
+
+    assert "昨天＝2026-12-30（週三）、今天＝2026-12-31（週四）" in text
+    assert "明天＝2027-01-01（週五）、後天＝2027-01-02（週六）" in text

@@ -29,6 +29,7 @@ from plan_rooms import (  # noqa: E402
     list_all,
     list_events,
     parse,
+    parse_day,
 )
 
 
@@ -97,8 +98,8 @@ def report(first: date, last: date) -> str:
 def main(argv: Sequence[str] | None = None) -> int:
     """Run the command line."""
     parser = argparse.ArgumentParser(description="列出某段日期的會議（只查詢）")
-    parser.add_argument("--from", dest="start", type=date.fromisoformat, required=True)
-    parser.add_argument("--to", dest="end", type=date.fromisoformat, required=True)
+    parser.add_argument("--from", dest="start", type=parse_day, required=True)
+    parser.add_argument("--to", dest="end", type=parse_day, required=True)
     args = parser.parse_args(argv)
     try:
         text = report(args.start, args.end)

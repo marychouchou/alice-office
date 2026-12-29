@@ -13,11 +13,16 @@ metadata:
 
 # 排會議與訂會議室
 
-照順序做。每一步都是因為以前真的出過錯才寫的。
+每一步都是因為以前真的出過錯才寫的。先分清楚使用者要哪一種：
+
+- **邀請人、移動、改時間、刪除**：會議已經存在。看完第 1、2 節直接做第 5 節，第一步是
+  `list_meetings.py --from 下週三 --to 下週三`（填使用者說的那天）找到那場會議。不要跑第 3、4 節另外建一場。
+- **新訂會議**：照順序做第 1 到第 4 節，最後做第 6 節核對。
 
 ## 1. 日期
 
-- 「今天」「這週」「下週」查 system prompt 的【日期】表，不要自己推算。
+- 使用者說「明天」「本週五」「下週三」時，不要自己換成日期：把原話直接填進下面兩支小程式的 `--from`／`--to`，
+  程式會換算並印出日期和星期。之後查詢、建立、移動、邀請，都用它印出來的那個日期。
 - 傳給工具的時間一律寫完整年份和時區：`2027-01-05T10:30:00+08:00`。
 - 工具回傳的 `startDayOfWeek` 跟你以為的星期不一樣，就是日期（多半是年份）錯了。
   停下來改正，不要解釋成「週曆算法不同」。
@@ -40,7 +45,7 @@ metadata:
 ### 只是查「今天／這週有什麼會議」
 
 ```bash
-python /opt/data/skills/alice/calendar-booking/scripts/list_meetings.py --from 2027-01-04 --to 2027-01-08
+python /opt/data/skills/alice/calendar-booking/scripts/list_meetings.py --from 下週一 --to 下週五
 ```
 
 一次查完個人行事曆和所有會議室的預約行事曆，照輸出回答。預約行事曆上也有別人的會議：標「你在名單上」
@@ -53,11 +58,12 @@ python /opt/data/skills/alice/calendar-booking/scripts/list_meetings.py --from 2
 
 ```bash
 python /opt/data/skills/alice/calendar-booking/scripts/plan_rooms.py \
-  --from 2027-03-01 --to 2027-03-31 --time 10:30-11:30 \
+  --from 下週一 --to 下週五 --time 10:30-11:30 \
   --title "(RD) daily meeting" --rooms 小 中 大
 ```
 
 - `--rooms` 照使用者說的優先順序，用名稱裡認得出來的字。只排一天就讓 `--from` 和 `--to` 同一天。
+  使用者說的是月份或確切日期，才填 `2027-03-01` 這種格式。
 - 預設排週一到週五，只排某幾天加 `--days 一三五`。國定假日自動跳過，使用者說要排才加 `--include-holidays`。
 - 一次最多 62 天，更長就分次跑。
 - 輸出每一天的會議室、已經建好的、全滿的，最後附上 `create_events` 的參數。
@@ -85,7 +91,8 @@ python /opt/data/skills/alice/calendar-booking/scripts/plan_rooms.py \
 
 ## 5. 移動和刪除
 
-- 先找到原本那一筆：對**每一間會議室的預約行事曆**各查一次那一天。會議室訂位不會出現在個人行事曆，
+- 先用 `list_meetings.py --from 下週三 --to 下週三`（填使用者說的那天）確認日期，以及會議在哪一間。
+- 再找到原本那一筆：對**每一間會議室的預約行事曆**各查一次那一天。會議室訂位不會出現在個人行事曆，
   只查個人行事曆找不到，不代表沒有這場會議。
 - 三間都查過還是找不到，就告訴使用者查了哪裡並問清楚。不要改成自己新建，也不要順便排其他天。
 - 「移到某間」＝在新會議室建立，再刪掉原本那筆。兩個動作都要做完。只動使用者說的那一天。
@@ -94,7 +101,7 @@ python /opt/data/skills/alice/calendar-booking/scripts/plan_rooms.py \
 
 ### 邀請或移除出席者
 
-會議已經存在時用 `update_event` 改那一筆，**不要重新建立**（會被當成重複而失敗）。
+先用 `list_meetings.py` 確認日期和會議在哪一間（同上）。會議已經存在時用 `update_event` 改那一筆，**不要重新建立**（會被當成重複而失敗）。
 `attendees` 會整份取代，所以先查出原本的名單，再加上或拿掉使用者說的人。
 建在會議室預約行事曆上的會議，寄件者是會議室不是使用者。沒有查證過就不要說「對方已經收到信」。
 

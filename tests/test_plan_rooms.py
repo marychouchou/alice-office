@@ -6,6 +6,7 @@ import importlib.util
 import json
 import sys
 from collections.abc import Callable
+from datetime import date
 from pathlib import Path
 from types import ModuleType
 
@@ -190,3 +191,36 @@ def test_the_same_meeting_under_another_name_or_time_is_not_booked_twice(
 
     assert f"有問題：當天已有 大 {start}-{end}「{title}」" in out
     assert "create_events" not in out
+
+
+@pytest.mark.parametrize(
+    ("said", "expected"),
+    [
+        ("明天", "2026-12-30"),
+        ("昨天", "2026-12-28"),
+        ("後天", "2026-12-31"),
+        ("本週五", "2027-01-01"),
+        ("這禮拜天", "2027-01-03"),
+        ("上週五", "2026-12-25"),
+        ("下週三", "2027-01-06"),
+        ("下周三", "2027-01-06"),
+        ("下個星期三", "2027-01-06"),
+        ("下下週一", "2027-01-11"),
+        ("2027-03-01", "2027-03-01"),
+    ],
+)
+def test_reads_days_the_way_the_user_says_them(
+    monkeypatch: pytest.MonkeyPatch, said: str, expected: str
+) -> None:
+    monkeypatch.setattr(planner, "today", lambda: date(2026, 12, 29))
+
+    assert planner.parse_day(said) == date.fromisoformat(expected)
+
+
+def test_an_unclear_day_is_refused_rather_than_guessed(capsys: pytest.CaptureFixture[str]) -> None:
+    argv = ["--from", "週三", "--to", "週三", "--time", "10:30-11:30", "--title", "x"]
+
+    with pytest.raises(SystemExit):
+        planner.main([*argv, "--rooms", "小"])
+
+    assert "看不懂日期「週三」" in capsys.readouterr().err
