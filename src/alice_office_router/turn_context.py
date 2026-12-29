@@ -30,11 +30,14 @@ _WEEKDAYS = "一二三四五六日"
 # violation did the damage, for the turns where the agent skips it anyway —
 # which it does when a handoff summary already looks like enough to go on.
 CALENDAR_SKILL_HINT = (
-    "【行事曆】要查詢、建立、移動、修改或刪除行事曆上的會議（包括訂會議室）時，如果這段對話還沒讀過"
+    "【查會議】只是問「有什麼會議」時，不用讀 skill，第一步就用 terminal 執行"
+    "「python /opt/data/skills/alice/calendar-booking/scripts/list_meetings.py"
+    " --from YYYY-MM-DD --to YYYY-MM-DD」（同一天就填一樣的日期）。它一次查完個人和所有會議室的"
+    "行事曆，直接照輸出回答，不要再逐一查。顯示「失敗」是沒查到，不是沒有會議。\n"
+    "【行事曆】要建立、移動、修改或刪除行事曆上的會議（包括訂會議室）時，如果這段對話還沒讀過"
     "排會議的 skill，第一個工具呼叫必須是 skill_view(name='calendar-booking')，再照它的步驟做。"
     "交接摘要或記憶裡已經有會議室規則和行事曆 ID，也一樣要先讀。"
     "會議室有自己的預約行事曆時，會議建在那裡，不是個人行事曆；"
-    "所以回答「有什麼會議」也要查那些預約行事曆，只查個人行事曆會漏掉。"
     "建立之前先查每一天的衝突，建完再查一次才回報。"
 )
 
