@@ -26,6 +26,7 @@ import httpx
 from alice_office_router.config import Settings
 from alice_office_router.container_manager import get_or_create_container
 from alice_office_router.conversation_log import Outcome, describe_error
+from alice_office_router.group_context import is_silence
 from alice_office_router.hermes_client import ask_hermes_agent
 from alice_office_router.session_hygiene import (
     HANDOFF_PROMPT,
@@ -36,6 +37,13 @@ from alice_office_router.session_hygiene import (
 )
 
 logger = logging.getLogger(__name__)
+
+# Handoff summaries being written ahead of a rotation, one per room, with the
+# epoch each one summarizes. Memory only, like the summary itself: after a
+# router restart the rotating turn simply writes it on the spot. An entry whose
+# epoch was retired some other way (a manual reset) is never used, and stays
+# until the room's next one replaces it.
+_handoffs: dict[str, tuple[int, asyncio.Task[str | None]]] = {}
 
 # What the room is told when the router gave up waiting for the turn (the
 # stream went silent for HERMES_IDLE_TIMEOUT_SECONDS, or the whole turn passed
@@ -106,42 +114,102 @@ def elapsed_ms(started: float) -> float:
 
 
 async def _generate_handoff(
-    target_url: str, room_key: str, retired_epoch: int, config: Settings
+    target_url: str, room_key: str, epoch: int, config: Settings, *, system: str | None = None
 ) -> str | None:
-    """Best-effort: ask the just-retired session for a one-shot handoff summary.
+    """Best-effort: ask an outgoing session for a one-shot handoff summary.
 
-    Sends one extra request to the retired epoch's session id (the rotation has
-    already happened in begin_turn) asking for a short summary of unfinished
-    items, preferences, and in-progress tasks. Any failure is logged and
-    swallowed — the new epoch then continues clean-slate, since a fresh session
-    with no summary still beats an ever-growing one. The summary is never
-    persisted: it exists only to be injected into this turn's user message.
+    Sends one extra request to that epoch's session id asking for a short
+    summary of unfinished items, preferences, and in-progress tasks. Any
+    failure is logged and swallowed — the new epoch then continues clean-slate,
+    since a fresh session with no summary still beats an ever-growing one.
 
     Args:
         target_url: The room's Hermes container base URL.
         room_key: The room key core routes on.
-        retired_epoch: The epoch just closed (whose session is summarized).
+        epoch: The epoch whose session is summarized.
         config: Application settings.
+        system: The system message of the turn that just ended. It sits in
+            front of the whole transcript, so repeating it lets the LLM backend
+            reuse its cache instead of reading the conversation again.
 
     Returns:
-        The handoff summary text, or None when the summary request failed.
+        The handoff summary text, or None when there is no usable one (the
+        request failed, or the group prompt made the agent answer with silence).
     """
-    old_session_id = session_id_for(room_key, retired_epoch)
     try:
         reply = await ask_hermes_agent(
             target_url,
-            old_session_id,
+            session_id_for(room_key, epoch),
             HANDOFF_PROMPT,
             config.HERMES_API_SERVER_KEY,
             idle_timeout_seconds=config.HERMES_IDLE_TIMEOUT_SECONDS,
             max_seconds=config.HERMES_REQUEST_TIMEOUT_SECONDS,
+            system=system,
         )
     except (httpx.HTTPError, ValueError, TimeoutError) as exc:
-        logger.warning(
-            f"Handoff summary failed for room {room_key}; continuing clean-slate ({exc})"
-        )
+        logger.warning(f"Handoff summary failed for room {room_key} epoch {epoch} ({exc})")
         return None
-    return reply.text
+    return None if is_silence(reply.text) else reply.text
+
+
+def _prepare_handoff(
+    target_url: str, room_key: str, epoch: int, config: Settings, *, system: str | None
+) -> None:
+    """Start writing a room's handoff summary while the user reads the reply.
+
+    Called when a finished turn crossed the watermark, so the room's next turn
+    is certain to rotate and nothing else will be added to this session first.
+
+    Args:
+        target_url: The room's Hermes container base URL.
+        room_key: The room key core routes on.
+        epoch: The epoch that is about to be retired.
+        config: Application settings.
+        system: The system message the finished turn ran under.
+    """
+    task = asyncio.create_task(
+        _generate_handoff(target_url, room_key, epoch, config, system=system),
+        name=f"handoff:{room_key}",
+    )
+    _handoffs[room_key] = (epoch, task)
+
+
+async def _take_handoff(
+    target_url: str, room_key: str, retired_epoch: int, config: Settings
+) -> str | None:
+    """Return the summary of a just-retired epoch, prepared or written now.
+
+    Waits for a prepared summary that is still being written. Asks for one on
+    the spot when none was prepared (idle rotation, router restart since) or
+    the prepared one came back empty.
+
+    Args:
+        target_url: The room's Hermes container base URL.
+        room_key: The room key core routes on.
+        retired_epoch: The epoch begin_turn just closed.
+        config: Application settings.
+
+    Returns:
+        The handoff summary text, or None when it could not be written.
+    """
+    epoch, task = _handoffs.pop(room_key, (None, None))
+    if task is not None and epoch == retired_epoch:
+        started = time.perf_counter()
+        # wait() rather than awaiting the task: whatever it raised belongs in
+        # the log, never in this user's turn.
+        await asyncio.wait({task})
+        logger.info(f"Prepared handoff used for {room_key}, waited {elapsed_ms(started)} ms")
+        if task.cancelled() or task.exception() is not None:
+            logger.error(f"Prepared handoff for room {room_key} did not finish: {task!r}")
+        elif summary := task.result():
+            return summary
+    return await _generate_handoff(target_url, room_key, retired_epoch, config)
+
+
+def cancel_handoffs() -> None:
+    """Cancel every summary still being written (called at lifespan shutdown)."""
+    for _epoch, task in list(_handoffs.values()):
+        task.cancel()
 
 
 async def ask_agent(
@@ -155,10 +223,11 @@ async def ask_agent(
     where a downstream error must never propagate — but never answering the
     user with silence. Session hygiene is applied here so 1:1 and group turns
     share it: begin_turn evaluates the triggers and rotates atomically (before
-    any await); a rotated turn then fetches a one-shot handoff summary from the
-    retired epoch's session and folds it into this turn's user text; a
-    successful turn records its token watermark (see session_hygiene, including
-    the accepted trade-offs of the non-persisted handoff).
+    any await); a rotated turn then folds the retired session's handoff summary
+    into this turn's user text; a successful turn records its context size and,
+    when that means the next turn will rotate, starts writing the summary in
+    the background so that turn need not wait for it (see session_hygiene,
+    including the accepted trade-offs of the non-persisted handoff).
 
     Args:
         room_key: Unique room key used to resolve the container and session.
@@ -186,7 +255,7 @@ async def ask_agent(
     plan = begin_turn(config, room_key)
     # retired_epoch is set exactly when this turn rotated (see TurnPlan).
     handoff = (
-        await _generate_handoff(target_url, room_key, plan.retired_epoch, config)
+        await _take_handoff(target_url, room_key, plan.retired_epoch, config)
         if plan.retired_epoch is not None
         else None
     )
@@ -234,7 +303,15 @@ async def ask_agent(
             error=reason,
         )
 
-    complete_turn(config, room_key, epoch=plan.epoch, prompt_tokens=result.prompt_tokens)
+    rotates_next = complete_turn(
+        config,
+        room_key,
+        epoch=plan.epoch,
+        prompt_tokens=result.prompt_tokens,
+        api_calls=result.api_calls,
+    )
+    if rotates_next:
+        _prepare_handoff(target_url, room_key, plan.epoch, config, system=system)
     return AgentTurn(
         outcome="replied",
         text=result.text,

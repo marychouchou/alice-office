@@ -585,8 +585,8 @@ qwen3 的思考模式會讓一次呼叫吐出數萬 reasoning token，且 Hermes
   不再讓 agent 為了驗算多燒三四次呼叫。
 
 既有房間要自己改 `config.yaml`（write-once）再 `docker restart`。跨輪的保險是 router 的
-`SESSION_ROTATE_PROMPT_TOKENS`（預設 120000，高於 Hermes 壓縮點；想讓 router 先換 epoch
-帶交接摘要，調到 80000 左右）。該輪的 session 已塞滿時，下一句先 `/new`。
+`SESSION_ROTATE_PROMPT_TOKENS`（預設 100000，比的是平均每次 LLM 呼叫的長度，低於 Hermes 壓縮點，
+所以會先由 router 換 epoch 帶交接摘要）。該輪的 session 已塞滿時，下一句先 `/new`。
 
 ### 2.12 Agent 查不到網路上的東西／一直用瀏覽器開搜尋頁被 bot 驗證擋
 

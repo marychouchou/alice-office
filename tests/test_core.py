@@ -1007,7 +1007,7 @@ async def test_successful_turn_records_token_watermark(tmp_path: Path) -> None:
         await process_inbound(_msg(), settings)
 
     state = load_state(settings, "line_room_AAA")
-    assert state.last_prompt_tokens == 4321
+    assert state.last_context_tokens == 4321
     assert state.epoch == 0
 
 

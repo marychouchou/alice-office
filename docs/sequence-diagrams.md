@@ -290,7 +290,7 @@ sequenceDiagram
         end
         R->>H: POST /v1/chat/completions（stream: true）<br/>X-Hermes-Session-Id: session_id_for(room_key, epoch)<br/>有摘要時前置注入 user message
         H-->>R: 回覆 + usage.prompt_tokens
-        R->>S: complete_turn：記 token 水位（epoch CAS）
+        R->>S: complete_turn：記對話長度（epoch CAS）；下一輪會輪替就先在背景寫交接摘要
         R-->>U: 回覆（使用者對輪替本身無感）
         Note over R,H: 以上為成功路徑。agent 失敗 → 不記水位、不回覆<br/>群組回覆是 silence token → 不送出
     end

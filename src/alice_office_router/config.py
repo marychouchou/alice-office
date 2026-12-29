@@ -140,21 +140,15 @@ class Settings(BaseSettings):
     # than this, its next agent-bound message rotates to a fresh Hermes session
     # (carrying a best-effort handoff summary). <=0 disables idle rotation.
     SESSION_IDLE_RESET_MINUTES: int = 1440
-    # Prompt-token watermark: when the last turn's reported prompt_tokens
-    # exceeds this, the next agent-bound message rotates the session. <=0
-    # disables it. IMPORTANT: usage.prompt_tokens is the SUM across all internal
-    # tool-loop iterations of one request, not the context-window size — it
-    # overestimates the live context and therefore fires early, which is the
-    # safe direction. Do not "fix" this threshold assuming context-size
-    # semantics; keep it well ABOVE Hermes's own compression trigger (floored
-    # at 75% of the LLM backend's context window) so compression gets a chance
-    # to fire first. Calibrated against live measurement: a single simple turn
-    # in a FRESH session already reports ~27k prompt_tokens in this deployment
-    # (huge Hermes system prompt + skills index, summed over iterations), so a
-    # routine 2-3-iteration tool turn would trip a 60k threshold with a
-    # near-empty transcript. 2026-09-15: LLM backend window doubled to 262144
-    # (compression trigger ~197k), so this doubled in lockstep to 240000.
-    SESSION_ROTATE_PROMPT_TOKENS: int = 240000
+    # Context-size watermark: when the last turn's average prompt per LLM call
+    # (session_hygiene.complete_turn) exceeds this, the next agent-bound message
+    # rotates the session. <=0 disables it. A fresh session already starts at
+    # ~27k in this deployment (Hermes system prompt + skills index). Keep it
+    # well below Hermes's own compression trigger (75% of the LLM window, ~197k
+    # here): compression moves the room to a child session the router cannot
+    # see. Lower also means faster, since an uncached prompt is read at roughly
+    # 1.7k tokens per second.
+    SESSION_ROTATE_PROMPT_TOKENS: int = 100000
     # Minimum level every logger in the router process emits (see
     # logging_setup.configure_logging). Noisy third-party loggers (docker,
     # httpx, ...) stay pinned at WARNING regardless, so DEBUG stays readable.

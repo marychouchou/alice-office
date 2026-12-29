@@ -225,8 +225,9 @@ flowchart TD
   session.json`），兩個獨立門檻（各自可用非正值關閉）：
   - **閒置**：距上次進 agent 的訊息超過 `SESSION_IDLE_RESET_MINUTES`
     （預設 1440 分＝1 天）；
-  - **Token 水位**：上一輪回應回報的 `prompt_tokens` 超過
-    `SESSION_ROTATE_PROMPT_TOKENS`（預設 120000）。
+  - **對話長度**：上一輪平均每次 LLM 呼叫的 prompt tokens 超過
+    `SESSION_ROTATE_PROMPT_TOKENS`（預設 100000）。這種輪替會在上一則回覆送出後就先在
+    背景寫好交接摘要，使用者不用等。
 - 任一命中，下一則要進 agent 的訊息會在送進 agent 前**同步**輪替（epoch+1，換一個
   全新 Hermes session），輪替本身在 `begin_turn` 單一同步呼叫內完成，避免併發訊息
   被退役 session 回答。
@@ -236,7 +237,7 @@ flowchart TD
   乾淨開始。
 - 舊逐字稿保留在舊 session id 下可稽核，不主動刪除。
 - 對應：`session_hygiene.py`（`begin_turn` / `complete_turn` / `build_turn_text`）、
-  `agent_turn._generate_handoff`；完整機制見 `docs/session-hygiene.md`。
+  `agent_turn._prepare_handoff` / `_take_handoff`；完整機制見 `docs/session-hygiene.md`。
 
 ### FR-06　Google 延遲授權＋群組逐人授權（gate_status：ok / unauthorized / notice / auth_link）
 

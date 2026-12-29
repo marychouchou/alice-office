@@ -19,6 +19,10 @@ from alice_office_router.google_oauth import oauth_router, set_on_authorized
 from alice_office_router.logging_setup import RequestContextMiddleware, configure_logging
 from alice_office_router.warmup import cancel_warmups
 
+# isort: split
+# Last: starting an import at agent_turn runs into the channels <-> core cycle.
+from alice_office_router.agent_turn import cancel_handoffs
+
 # Before anything else logs: every logger in this process (uvicorn's too)
 # renders through one structlog formatter from here on (logging_setup).
 _settings = get_settings()
@@ -62,6 +66,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     yield
     set_on_authorized(None)
     cancel_warmups()
+    cancel_handoffs()
     logger.info("Alice Office Router shutting down.")
 
 

@@ -11,11 +11,12 @@ audit. Epoch 0 sends the bare room_key, byte-identical to the legacy behaviour,
 so an existing room keeps its history until it first rotates.
 
 Rotation comes three ways: a manual reset command ({"/new", "/reset", "新對話"},
-a clean slate with no handoff); an idle timeout; or a prompt-token watermark.
+a clean slate with no handoff); an idle timeout; or a context-size watermark.
 Because switching sessions is total amnesia here (no cross-session memory is
 enabled in this deployment), an automatic rotation carries a one-shot handoff:
-after `begin_turn` bumps the epoch, agent_turn asks the *retired* session for a
-short summary and injects it into the first user message of the new epoch — a
+agent_turn asks the outgoing session for a short summary — in the background
+as soon as `complete_turn` reports the watermark was crossed, otherwise after
+`begin_turn` has bumped the epoch — and injects it into the first user message of the new epoch — a
 request-level system message is ephemeral in Hermes (never persisted), so the
 summary must ride inside a user message to survive the whole epoch. The summary
 is never persisted here (this module only builds the injected text; agent_turn.py
@@ -96,15 +97,18 @@ class SessionState(BaseModel):
             Defaults to now (never 0.0) so a room whose session.json doesn't
             exist yet reads as just-active, not instantly idle — otherwise the
             first message after a deploy would idle-rotate every legacy room.
-        last_prompt_tokens: The last turn's reported prompt_tokens, or None when
-            never reported. Compared against SESSION_ROTATE_PROMPT_TOKENS.
+        last_context_tokens: The last turn's average prompt size per LLM call
+            (see complete_turn), or None when never reported. Compared against
+            SESSION_ROTATE_PROMPT_TOKENS. Replaces last_prompt_tokens, which
+            held a sum over the turn's calls: under a new name, a stored sum is
+            ignored instead of tripping the new, lower threshold on deploy.
     """
 
     model_config = ConfigDict(extra="ignore")
 
     epoch: int = 0
     last_activity_ts: float = Field(default_factory=time.time)
-    last_prompt_tokens: int | None = None
+    last_context_tokens: int | None = None
 
 
 class TurnPlan(BaseModel):
@@ -253,14 +257,14 @@ def reset_session(config: Settings, room_key: str) -> None:
         room_key: The room key core routes on.
     """
     state = load_state(config, room_key)
-    _write_state(config, room_key, SessionState(epoch=state.epoch + 1, last_prompt_tokens=None))
+    _write_state(config, room_key, SessionState(epoch=state.epoch + 1))
 
 
 def _should_rotate(state: SessionState, config: Settings, now: float) -> bool:
     """Whether a room's next agent-bound turn should rotate to a fresh session.
 
     Fires on either trigger: the room was idle longer than
-    SESSION_IDLE_RESET_MINUTES, or the last turn's prompt_tokens exceeded
+    SESSION_IDLE_RESET_MINUTES, or the last turn's context size exceeded
     SESSION_ROTATE_PROMPT_TOKENS. Each threshold is disabled by a non-positive
     value. Epoch 0 rotates like any other epoch — only session_id_for treats 0
     specially.
@@ -280,8 +284,8 @@ def _should_rotate(state: SessionState, config: Settings, now: float) -> bool:
     token_limit = config.SESSION_ROTATE_PROMPT_TOKENS
     return (
         token_limit > 0
-        and state.last_prompt_tokens is not None
-        and state.last_prompt_tokens > token_limit
+        and state.last_context_tokens is not None
+        and state.last_context_tokens > token_limit
     )
 
 
@@ -313,7 +317,7 @@ def begin_turn(config: Settings, room_key: str) -> TurnPlan:
     now = time.time()
     state = load_state(config, room_key)
     if _should_rotate(state, config, now):
-        rotated = SessionState(epoch=state.epoch + 1, last_prompt_tokens=None)
+        rotated = SessionState(epoch=state.epoch + 1)
         if _write_state(config, room_key, rotated):
             return TurnPlan(epoch=rotated.epoch, rotated=True, retired_epoch=state.epoch)
         return TurnPlan(epoch=state.epoch, rotated=False, retired_epoch=None)
@@ -344,9 +348,22 @@ def build_turn_text(handoff: str | None, text: str) -> str:
 
 
 def complete_turn(
-    config: Settings, room_key: str, *, epoch: int, prompt_tokens: int | None
-) -> None:
-    """Record a finished turn's token watermark, epoch-guarded.
+    config: Settings,
+    room_key: str,
+    *,
+    epoch: int,
+    prompt_tokens: int | None,
+    api_calls: int | None,
+) -> bool:
+    """Record a finished turn's context size, epoch-guarded.
+
+    Hermes reports prompt_tokens summed over every LLM call the turn made, so
+    the raw number measures how many tools were used, not how long the
+    conversation is: an 11-call weather lookup read as 442k tokens on a ~40k
+    context, and rotated the room. Dividing by the call count gives the average
+    prompt, slightly under the final one because the context grows as the turn
+    goes. When the call count is unknown the sum is kept, which can only rotate
+    early.
 
     Compare-and-swap on `epoch`: a turn that finishes after the room has
     already rotated underneath it (a manual reset or a newer message won the
@@ -361,10 +378,17 @@ def complete_turn(
         epoch: The epoch this turn ran under (its CAS token).
         prompt_tokens: The reply's reported prompt_tokens, or None to keep the
             existing watermark.
+        api_calls: How many LLM calls that sum covers, or None if unknown.
+
+    Returns:
+        True when the room's next turn will rotate, so the caller can prepare
+        the handoff summary ahead of it.
     """
     if prompt_tokens is None:
-        return
+        return False
     state = load_state(config, room_key)
     if state.epoch != epoch:
-        return
-    _write_state(config, room_key, state.model_copy(update={"last_prompt_tokens": prompt_tokens}))
+        return False
+    context_tokens = prompt_tokens // max(api_calls or 1, 1)
+    updated = state.model_copy(update={"last_context_tokens": context_tokens})
+    return _write_state(config, room_key, updated) and _should_rotate(updated, config, time.time())

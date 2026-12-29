@@ -80,7 +80,7 @@ def test_load_state_missing_file_returns_active_defaults(tmp_path: Path) -> None
     state = load_state(_settings(tmp_path), _ROOM)
 
     assert state.epoch == 0
-    assert state.last_prompt_tokens is None
+    assert state.last_context_tokens is None
     assert state.last_activity_ts > 0  # never 0.0 — a legacy room reads as just-active
 
 
@@ -153,13 +153,13 @@ def test_reset_command_one_to_one_ignores_callwords(tmp_path: Path) -> None:
 def test_reset_session_bumps_epoch_and_clears_watermark(tmp_path: Path) -> None:
     """A manual reset bumps the epoch and clears the token watermark."""
     settings = _settings(tmp_path)
-    _seed(settings, _ROOM, SessionState(epoch=2, last_prompt_tokens=999))
+    _seed(settings, _ROOM, SessionState(epoch=2, last_context_tokens=999))
 
     reset_session(settings, _ROOM)
 
     state = load_state(settings, _ROOM)
     assert state.epoch == 3
-    assert state.last_prompt_tokens is None
+    assert state.last_context_tokens is None
 
 
 # ---------------------------------------------------------------------------
@@ -180,7 +180,7 @@ def test_begin_turn_idle_rotates_atomically(tmp_path: Path) -> None:
     # Persisted immediately: a racing message already sees the new epoch.
     state = load_state(settings, _ROOM)
     assert state.epoch == 3
-    assert state.last_prompt_tokens is None
+    assert state.last_context_tokens is None
 
 
 def test_begin_turn_no_rotation_when_within_idle_window(tmp_path: Path) -> None:
@@ -209,7 +209,7 @@ def test_begin_turn_rotates_on_token_watermark(tmp_path: Path) -> None:
     _seed(
         settings,
         _ROOM,
-        SessionState(epoch=0, last_activity_ts=time.time(), last_prompt_tokens=120001),
+        SessionState(epoch=0, last_activity_ts=time.time(), last_context_tokens=120001),
     )
 
     plan = begin_turn(settings, _ROOM)
@@ -224,7 +224,7 @@ def test_begin_turn_token_disabled_when_threshold_nonpositive(tmp_path: Path) ->
     _seed(
         settings,
         _ROOM,
-        SessionState(epoch=0, last_activity_ts=time.time(), last_prompt_tokens=10**9),
+        SessionState(epoch=0, last_activity_ts=time.time(), last_context_tokens=10**9),
     )
 
     assert begin_turn(settings, _ROOM).rotated is False
@@ -255,7 +255,7 @@ def test_begin_turn_second_call_does_not_rotate_again(tmp_path: Path) -> None:
         settings,
         _ROOM,
         SessionState(
-            epoch=1, last_activity_ts=time.time() - 2 * _DAY_SECONDS, last_prompt_tokens=10**9
+            epoch=1, last_activity_ts=time.time() - 2 * _DAY_SECONDS, last_context_tokens=10**9
         ),
     )
 
@@ -320,29 +320,29 @@ def test_complete_turn_writes_watermark(tmp_path: Path) -> None:
     settings = _settings(tmp_path)
     _seed(settings, _ROOM, SessionState(epoch=2))
 
-    complete_turn(settings, _ROOM, epoch=2, prompt_tokens=1234)
+    complete_turn(settings, _ROOM, epoch=2, prompt_tokens=1234, api_calls=1)
 
-    assert load_state(settings, _ROOM).last_prompt_tokens == 1234
+    assert load_state(settings, _ROOM).last_context_tokens == 1234
 
 
 def test_complete_turn_none_tokens_preserve_prior_watermark(tmp_path: Path) -> None:
     """prompt_tokens=None keeps the existing watermark (nothing usable reported)."""
     settings = _settings(tmp_path)
-    _seed(settings, _ROOM, SessionState(epoch=2, last_prompt_tokens=999))
+    _seed(settings, _ROOM, SessionState(epoch=2, last_context_tokens=999))
 
-    complete_turn(settings, _ROOM, epoch=2, prompt_tokens=None)
+    complete_turn(settings, _ROOM, epoch=2, prompt_tokens=None, api_calls=None)
 
-    assert load_state(settings, _ROOM).last_prompt_tokens == 999
+    assert load_state(settings, _ROOM).last_context_tokens == 999
 
 
 def test_complete_turn_noop_on_stale_epoch(tmp_path: Path) -> None:
     """A turn finishing after the room rotated must not write a stale watermark."""
     settings = _settings(tmp_path)
-    _seed(settings, _ROOM, SessionState(epoch=5, last_prompt_tokens=10))
+    _seed(settings, _ROOM, SessionState(epoch=5, last_context_tokens=10))
 
-    complete_turn(settings, _ROOM, epoch=2, prompt_tokens=1234)
+    complete_turn(settings, _ROOM, epoch=2, prompt_tokens=1234, api_calls=1)
 
-    assert load_state(settings, _ROOM).last_prompt_tokens == 10
+    assert load_state(settings, _ROOM).last_context_tokens == 10
 
 
 # ---------------------------------------------------------------------------
@@ -366,3 +366,43 @@ def test_build_turn_text_wraps_handoff_block() -> None:
         "\n"
         "你好"
     )
+
+
+def test_complete_turn_judges_context_size_not_the_number_of_tool_calls(tmp_path: Path) -> None:
+    """The sum over an 11-call turn is far over the limit; its ~40k context is not."""
+    settings = _settings(tmp_path, SESSION_ROTATE_PROMPT_TOKENS=100000)
+
+    rotates = complete_turn(settings, _ROOM, epoch=0, prompt_tokens=442530, api_calls=11)
+
+    assert rotates is False
+    assert load_state(settings, _ROOM).last_context_tokens == 40230
+    assert begin_turn(settings, _ROOM).rotated is False
+
+
+def test_complete_turn_announces_the_rotation_begin_turn_then_makes(tmp_path: Path) -> None:
+    """A long context is reported right away, and the next turn does rotate."""
+    settings = _settings(tmp_path, SESSION_ROTATE_PROMPT_TOKENS=100000)
+
+    assert complete_turn(settings, _ROOM, epoch=0, prompt_tokens=220000, api_calls=2) is True
+    assert begin_turn(settings, _ROOM).retired_epoch == 0
+
+
+def test_complete_turn_without_a_call_count_falls_back_to_the_sum(tmp_path: Path) -> None:
+    """An unknown call count can only rotate early, never crash or miss."""
+    settings = _settings(tmp_path, SESSION_ROTATE_PROMPT_TOKENS=100000)
+
+    assert complete_turn(settings, _ROOM, epoch=0, prompt_tokens=120000, api_calls=None) is True
+
+
+def test_a_sum_stored_by_an_older_router_does_not_rotate_on_upgrade(tmp_path: Path) -> None:
+    """last_prompt_tokens held a sum; read against the new limit it would rotate every room."""
+    settings = _settings(tmp_path, SESSION_ROTATE_PROMPT_TOKENS=100000)
+    path = settings.room_router_state_dir(_ROOM) / "session.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        f'{{"epoch": 3, "last_activity_ts": {time.time()}, "last_prompt_tokens": 445023}}'
+    )
+
+    plan = begin_turn(settings, _ROOM)
+
+    assert (plan.epoch, plan.rotated) == (3, False)

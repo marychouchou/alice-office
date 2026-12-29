@@ -57,7 +57,7 @@ sequenceDiagram
     S-->>R: epoch=N（兩個門檻都未觸發）
     R->>H: POST /v1/chat/completions<br/>X-Hermes-Session-Id: room_key#35;N
     H-->>R: 回覆 + usage.prompt_tokens
-    R->>S: complete_turn：記 token 水位（epoch CAS）
+    R->>S: complete_turn：記對話長度（epoch CAS）
     R-->>U: 回覆
 ```
 
@@ -70,7 +70,7 @@ sequenceDiagram
 {
   "epoch": 0,
   "last_activity_ts": 1721000000.0,
-  "last_prompt_tokens": null
+  "last_context_tokens": null
 }
 ```
 
@@ -78,7 +78,7 @@ sequenceDiagram
 |---|---|
 | `epoch` | 目前的 session epoch。0 = 仍用裸 `room_key`（舊逐字稿完整保留） |
 | `last_activity_ts` | 上一次「要進 agent 的訊息」開始處理的 epoch 秒。**預設 now，永不是 0.0** |
-| `last_prompt_tokens` | 上一則回應回報的 `prompt_tokens`，未回報則 `null` |
+| `last_context_tokens` | 上一則回覆平均每次 LLM 呼叫的 prompt tokens（加總 ÷ 步數），未回報則 `null`。舊欄位 `last_prompt_tokens` 存的是加總，讀檔時直接忽略 |
 
 交接摘要**不落地**（one-shot，見下方交接流程）；`SessionState` 的 `extra="ignore"` 讓
 舊版寫過 `pending_handoff` 欄位的檔案照樣解析。
@@ -133,20 +133,23 @@ sequenceDiagram
 這個同步呼叫裡 bump，不等交接，見下方併發推理）：
 
 - **閒置**：`now - last_activity_ts > SESSION_IDLE_RESET_MINUTES × 60`（預設 1440 分＝1 天）
-- **Token 水位**：`last_prompt_tokens > SESSION_ROTATE_PROMPT_TOKENS`（預設 120000）
+- **對話長度**：`last_context_tokens > SESSION_ROTATE_PROMPT_TOKENS`（預設 100000）
 
 兩個門檻設 **<=0 各自關閉**（見 `config.py`／`.env.example`）。
 
-#### ⚠️ prompt_tokens 累計語意警語
+#### 為什麼要除以步數
 
-回應的 `usage.prompt_tokens` 是**單次 request 內所有 tool-loop 迭代的累計**，不是 context
-視窗大小。它會高估實際 context，因此只會**提早**觸發輪替（安全方向）。不要把門檻當成
-context 大小去「修正」——它本來就該設在遠低於 Hermes 自己 compression 觸發點的位置，讓
-Hermes 那個會 rotate 到 router 看不到的 child session 的壓縮永遠不觸發。實測校準：本部署
-**全新 session 的單一簡單 turn 就回報約 27k**（Hermes 系統提示＋skills index 很大，再乘上
-tool-loop 迭代數），60000 會在逐字稿還很小時就被一般 2-3 迭代的 tool turn 踩中，所以預設
-定在 120000。回應回報 0 或負數時，`hermes_client` 在解析邊界正規化為 `None`（0 是 server
-「沒統計」的預設，不是真的 0 tokens），這種 turn 不會覆蓋既有 watermark。
+`usage.prompt_tokens` 是**單次 request 內所有 tool-loop 迭代的加總**，量到的是「用了幾次工具」，
+不是「對話多長」。2026-12-29 以前直接拿加總去比，SIT 一天 24 輪裡誤輪替 4 次，每次讓使用者多等
+30–68 秒：例如查天氣用了 11 步，加總 442,530，實際 context 只有約 4 萬。
+
+現在 `complete_turn` 存的是 `prompt_tokens // api_calls`。平均值會比最後一步略低（context 在一輪內
+會長大），`api_calls` 讀不到時退回加總，只可能提早輪替。回應回報 0 或負數時，`hermes_client` 在
+解析邊界正規化為 `None`，不會覆蓋既有值。
+
+門檻的上下限：全新 session 起點約 27k（Hermes 系統提示＋skills index）；上限要明顯低於 Hermes 自己的
+壓縮門檻（LLM 視窗的 75%，目前約 197k），因為壓縮會換到 router 看不到的 child session。設得越高，
+對話拖長後每一步越慢（沒命中快取時每秒約讀 1.7k tokens）。
 
 ## 交接流程與注入格式（one-shot，不落地）
 
@@ -156,7 +159,8 @@ tool-loop 迭代數），60000 會在逐字稿還很小時就被一般 2-3 迭�
    `SessionState(epoch=old+1)`（activity 蓋新、watermark 清空），回
    `TurnPlan{epoch=old+1, rotated=True, retired_epoch=old}`；未命中 → 只寫回
    `last_activity_ts=now`，回 `TurnPlan{epoch, rotated=False, retired_epoch=None}`。
-2. `rotated` 為真 → `agent_turn._generate_handoff`：對**剛退役的** session id（`retired_epoch`）多打一次
+2. `rotated` 為真 → `agent_turn._take_handoff`：有事先寫好的摘要就直接用（還在寫就等它寫完），
+   沒有才用 `_generate_handoff` 對**剛退役的** session id（`retired_epoch`）現場多打一次
    `ask_hermes_agent(HANDOFF_PROMPT)`，要一份 ≤300 字摘要（未完成事項／使用者偏好／進行中
    任務）。失敗（`httpx.HTTPError`／`ValueError`）→ log warning、回 `None`、新 epoch 乾淨開始。
    摘要**只存在這個 turn 的記憶體裡，不寫進狀態檔**。
@@ -171,8 +175,13 @@ tool-loop 迭代數），60000 會在逐字稿還很小時就被一般 2-3 迭�
    <原本的 user 訊息（群組路徑則是已經打好標籤的 prompt）>
    ```
 
-4. `ask_hermes_agent` 成功 → `complete_turn(epoch=plan.epoch, prompt_tokens=...)` 寫回
-   token watermark（epoch CAS guard）。
+4. `ask_hermes_agent` 成功 → `complete_turn(...)` 寫回對話長度（epoch CAS guard），並回報
+   「下一輪會不會輪替」。會的話立刻由 `_prepare_handoff` 在**背景**寫摘要，讓使用者讀回覆的時間
+   拿來寫，下一則訊息不用等。背景請求帶跟剛結束那輪一樣的 system message：它排在整段逐字稿
+   前面，換掉就會讓 LLM 的 prompt cache 整段失效。
+
+背景摘要只在記憶體（`agent_turn._handoffs`），router 重啟就沒了，下一輪會改成現場寫；關機時由
+`cancel_handoffs` 取消。閒置輪替無法預知，所以仍是現場寫。
 
 **為什麼注入 user message 而不是 system message**：request 內的 system message 在
 Hermes 容器內是 ephemeral（不寫 DB），下一則訊息就看不到；user message 會存進 transcript，
@@ -209,7 +218,7 @@ await），不會被 mid-write 搶佔，狀態檔不需要 lock。唯一的空�
 | 兩個門檻環境變數 | `config.py` 的 `SESSION_IDLE_RESET_MINUTES`／`SESSION_ROTATE_PROMPT_TOKENS`（`.env.example` 有繁中說明） |
 | 狀態檔路徑 | `config.room_router_state_dir(room_id)` |
 | 所有 session 邏輯 | `session_hygiene.py`（純函式；router／core 只呼叫、不寫判斷內容） |
-| 交接的兩次 HTTP 呼叫 | `agent_turn._generate_handoff` / `agent_turn.ask_agent` |
+| 交接摘要：背景先寫／取用／現場寫 | `agent_turn._prepare_handoff` / `_take_handoff` / `_generate_handoff` |
 | 回應解析出 `prompt_tokens` | `hermes_client.AgentReply` / `_Usage`（<=0 → None） |
 | 自我 @mention 剝除 | `channels/line/events._strip_self_mentions`（UTF-16 offset，見該檔註解） |
 
