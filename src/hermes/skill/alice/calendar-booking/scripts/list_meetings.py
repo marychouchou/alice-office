@@ -29,6 +29,7 @@ from plan_rooms import (  # noqa: E402
     WEEKDAYS,
     PlanError,
     calendar_name,
+    find_room,
     is_day_off,
     list_all,
     list_events,
@@ -86,7 +87,7 @@ def split_by_owner(
 def describe(item: dict, day: date, where: str, note: str) -> tuple[str, str] | None:
     """One event as (sort key, line) for a day, or None when it is not on that day."""
     title = item.get("summary") or "（沒有標題）"
-    tail = f"｜{where}" + (f"｜{note}" if note else "")
+    tail = "".join(f"｜{part}" for part in (where, note) if part)
     if "date" in item["start"]:
         if not item["start"]["date"] <= day.isoformat() < item["end"]["date"]:
             return None
@@ -98,8 +99,30 @@ def describe(item: dict, day: date, where: str, note: str) -> tuple[str, str] | 
     return f"{start:%H:%M}", f"  {start:%H:%M}-{end:%H:%M}｜{title}{tail}"
 
 
-def report(first: date, last: date, scope: str) -> str:
-    """Build the day-by-day listing of the user's meetings, or of every room's."""
+def by_owner(
+    day: date, mine: list[tuple[str, dict, str]], names: dict[str, str]
+) -> list[str]:
+    """The user's own meetings on a day, in time order."""
+    rows = [r for c, item, note in mine if (r := describe(item, day, names[c], note))]
+    return [text for _key, text in sorted(rows)] or ["  沒有你的會議"]
+
+
+def by_room(day: date, events: list[tuple[str, dict, str]], names: dict[str, str]) -> list[str]:
+    """Every calendar's meetings on a day, under its own heading.
+
+    In one list sorted by time, the agent asked about one room overlooked its
+    meeting and said the room was free (6 of 10 replays).
+    """
+    lines = []
+    for calendar_id, name in names.items():
+        rows = [r for c, i, n in events if c == calendar_id and (r := describe(i, day, "", n))]
+        lines.append(f"  【{name}】" + ("" if rows else "沒有會議"))
+        lines += [f"  {text}" for _key, text in sorted(rows)]
+    return lines
+
+
+def report(first: date, last: date, scope: str, room: str = "") -> str:
+    """Build the day-by-day listing of the user's meetings, or of the rooms' (or one room's)."""
     if not first <= last <= first + timedelta(days=MAX_DAYS):
         raise PlanError(f"日期範圍要由前到後，而且一次最多 {MAX_DAYS} 天。")
     begin = datetime.combine(first, time(), TAIPEI)
@@ -119,7 +142,9 @@ def report(first: date, last: date, scope: str) -> str:
     if not me:
         raise PlanError("找不到使用者的個人行事曆，分不出哪些是他的會議。")
     mine, others = split_by_owner(found, me)
-    shown, empty = (mine, "沒有你的會議") if scope == "mine" else (mine + others, "沒有會議")
+    if scope == "rooms" and room:
+        wanted = find_room(room, calendars)
+        names = {wanted.booking_id: wanted.booking_name}
 
     lines = [f"已查 {len(names)} 個行事曆：{'、'.join(names.values())}", SCOPE_NOTES[scope]]
     for offset in range((last - first).days + 1):
@@ -131,12 +156,10 @@ def report(first: date, last: date, scope: str) -> str:
         ]
         heading = f"{day.isoformat()} 週{WEEKDAYS[day.weekday()]}"
         lines += ["", heading + (f"（國定假日 {'、'.join(off)}）" if off else "")]
-        rows = [
-            row
-            for calendar_id, item, note in shown
-            if (row := describe(item, day, names[calendar_id], note))
-        ]
-        lines += [text for _key, text in sorted(rows)] or [f"  {empty}"]
+        if scope == "mine":
+            lines += by_owner(day, mine, names)
+        else:
+            lines += by_room(day, mine + others, names)
     return "\n".join(lines)
 
 
@@ -146,9 +169,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--from", dest="start", type=parse_day, required=True)
     parser.add_argument("--to", dest="end", type=parse_day, required=True)
     parser.add_argument("--scope", choices=tuple(SCOPE_NOTES), default="mine")
+    parser.add_argument("--room", default="", help="只看某一間會議室，例如 中")
     args = parser.parse_args(argv)
     try:
-        text = report(args.start, args.end, args.scope)
+        text = report(args.start, args.end, args.scope, args.room)
     except PlanError as exc:
         sys.stderr.write(f"失敗：{exc}\n")
         return 1

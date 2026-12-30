@@ -424,9 +424,10 @@ def handle_list_meetings(args: dict, **_: Any) -> str:
     # Anything but an explicit "rooms" is the narrow answer: other people's
     # meetings must not reach the reply because the model left a field out.
     scope = "rooms" if args.get("scope") == "rooms" else "mine"
-    return _run(
-        _MEETINGS_SCRIPT, [f"--from={start}", f"--to={end}", f"--scope={scope}"], timeout=90
-    )
+    argv = [f"--from={start}", f"--to={end}", f"--scope={scope}"]
+    if scope == "rooms" and (room := str(args.get("room") or "").strip()):
+        argv.append(f"--room={room}")
+    return _run(_MEETINGS_SCRIPT, argv, timeout=90)
 
 
 def _words(value: Any) -> list[str]:

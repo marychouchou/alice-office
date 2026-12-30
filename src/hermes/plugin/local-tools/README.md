@@ -74,7 +74,7 @@ Plugin 的執行資料（SQLite DB、法規快取、截圖等）統一放在：
 | `longmem` | `alice-tools-pack/memory/` | 本機長期記憶（原名 `memory`，與 hermes 內建衝突改名） |
 | `research` | `alice-tools-pack/research/` | AI 助理生態系查詢 |
 | `image_ocr` | `alice-tools-pack/image-ocr/` | PDF／圖片讀取（PDF 文字層優先、掃描頁才走視覺模型） |
-| `list_meetings` | `calendar-booking` skill 的 `scripts/list_meetings.py` | 查會議：個人和所有會議室的行事曆一次查完；`scope` 填 `mine` 只列使用者自己的，`rooms` 列會議室全部的；日期吃「明天」「下週三」這種說法 |
+| `list_meetings` | `calendar-booking` skill 的 `scripts/list_meetings.py` | 查會議：個人和所有會議室的行事曆一次查完；`scope` 填 `mine` 只列使用者自己的，`rooms` 列會議室全部的，可用 `room` 只看一間；日期吃「明天」「下週三」這種說法 |
 | `book_meetings` | 同上，`scripts/book_rooms.py` | 新訂會議：查衝突、照順序挑會議室、建立，再讀一次行事曆核對；只新增，重跑不會重複 |
 | `move_meeting` | 同上，`scripts/move_rooms.py` | 換會議室：找到會議、確認新的那間有空、用 Google 的 move API 一次移過去，再核對；別人訂的不動 |
 | `webdriver` | `alice-tools-pack/browser/` | 瀏覽器自動化（原名 `browser`，與 hermes 內建衝突改名） |

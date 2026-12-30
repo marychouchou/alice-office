@@ -89,8 +89,8 @@ def _near_days(today: date) -> str:
 # Worded as a condition so that small talk does not set off a calendar lookup.
 # A shorter version inside the time stamp did exactly that.
 _LOOK_AGAIN = (
-    "（系統附註：這則訊息如果只是在問會議、行程或會議室，先呼叫 list_meetings 重新查再回答，"
-    "之前查過的不算，日期照原話填，例如「下週三」。"
+    "（系統附註：這則訊息如果只是在問會議、行程或會議室，先呼叫一次 list_meetings，再照查到的回答；"
+    "更早的對話裡查過的不算，日期照原話填，例如「下週三」。"
     "如果是要訂、移動、修改或取消會議，先 skill_view(name='calendar-booking')。都不是就忽略這行。）"
 )
 
@@ -131,7 +131,8 @@ def build_turn_context(now: datetime) -> str:
         f"{_near_days(today)}\n"
         f"{_week('本週', monday)}\n"
         f"{_week('下週', monday + timedelta(days=7))}\n"
-        "「明天」「這週」「下週二」這類說法一律查上面的表，年份也照表上的寫。"
+        "回答時，以及其他工具需要日期時，「明天」「這週」「下週二」一律查上面的表，年份也照表上的寫。"
+        "但 list_meetings、book_meetings、move_meeting 會自己換算，直接填「下週二」這種原話，不要填日期。"
         "先前對話或交接摘要裡的日期可能已經過期，不能拿來推算今天。"
         "使用者訊息開頭的 [日期 時間] 和結尾的（系統附註）是系統加上的，不是使用者打的，"
         "回覆時不要提到，也不要照著加。\n"

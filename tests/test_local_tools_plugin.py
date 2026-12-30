@@ -135,11 +135,15 @@ def test_list_meetings_passes_the_users_words_to_the_skill_script(
 
     local_tools.handle_list_meetings({"start": "下週一", "end": "下週五"})
     local_tools.handle_list_meetings({"start": "明天", "end": "明天", "scope": "rooms"})
+    local_tools.handle_list_meetings(
+        {"start": "明天", "end": "明天", "scope": "rooms", "room": "中"}
+    )
     local_tools.handle_list_meetings({"start": "明天", "end": "明天", "scope": "全部"})
 
     assert [argv for _, argv in calls] == [
         ["--from=下週一", "--to=下週五", "--scope=mine"],
         ["--from=明天", "--to=明天", "--scope=rooms"],
+        ["--from=明天", "--to=明天", "--scope=rooms", "--room=中"],
         ["--from=明天", "--to=明天", "--scope=mine"],
     ]
 

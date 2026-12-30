@@ -60,12 +60,34 @@ def test_merges_the_personal_and_room_calendars_in_time_order(
         ),
     ]
 
-    out = _run(capsys, "2026-12-29", "2026-12-30", "--scope", "rooms")
+    out = _run(capsys, "2026-12-29", "2026-12-30")
 
     assert out.index("10:30-11:30｜daily｜會議室(小)(3)預約｜你建立的") < out.index(
         "14:00-15:00｜牙醫"
     )
-    assert "10:00-11:00｜別人的｜會議室(小)(3)預約｜別人訂的，建立者 x@example.com\n" in out
+
+
+def test_a_room_listing_puts_each_calendar_under_its_own_heading_even_when_empty(
+    calendars: dict[str, list[dict]], capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Mixed into one list, a room's only meeting was overlooked and the room called free."""
+    calendars[ROOM] = [
+        _event(
+            "2026-12-30T10:00:00+08:00",
+            "2026-12-30T11:00:00+08:00",
+            "別人的",
+            creator={"email": "x@example.com"},
+        ),
+    ]
+
+    out = _run(capsys, "2026-12-29", "2026-12-30", "--scope", "rooms")
+
+    first, second = out.split("2026-12-30 週三")
+    assert "【會議室(小)(3)預約】沒有會議" in first
+    assert "【個人行事曆】沒有會議" in second
+    assert (
+        "【會議室(小)(3)預約】\n    10:00-11:00｜別人的｜別人訂的，建立者 x@example.com" in second
+    )
 
 
 def test_other_peoples_meetings_are_left_out_unless_asked_for(
@@ -149,3 +171,17 @@ def test_a_failed_lookup_is_never_reported_as_no_meetings(
 
 def test_running_it_leaves_no_bytecode_in_the_skill_folder() -> None:
     assert sys.dont_write_bytecode
+
+
+def test_asking_about_one_room_lists_only_that_room(
+    calendars: dict[str, list[dict]], capsys: pytest.CaptureFixture[str]
+) -> None:
+    calendars[ME] = [_event("2026-12-29T14:00:00+08:00", "2026-12-29T15:00:00+08:00", "牙醫")]
+
+    out = _run(capsys, "2026-12-29", "2026-12-29", "--scope", "rooms", "--room", "小")
+
+    assert "【會議室(小)(3)預約】沒有會議" in out
+    assert "牙醫" not in out
+    unknown = ["--from=2026-12-29", "--to=2026-12-29", "--scope=rooms", "--room=地下室"]
+    assert list_meetings.main(unknown) == 1
+    assert "找不到" in capsys.readouterr().err

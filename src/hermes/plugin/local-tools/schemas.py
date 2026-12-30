@@ -225,6 +225,13 @@ OCR_SCHEMA = {
     },
 }
 
+# Offered "or YYYY-MM-DD" on equal terms, the model converted 下週二 itself and
+# looked at the wrong day; the scripts convert these words reliably.
+_USERS_WORDS = (
+    "照抄使用者說的，工具會換算：今天、明天、本週一、下週二。**不要自己換算成日期**；"
+    "使用者自己講了幾月幾號，才填 YYYY-MM-DD"
+)
+
 LIST_MEETINGS_SCHEMA = {
     "description": (
         "查有什麼會議、行程，或會議室有沒有空（只查詢，不會更動任何會議）。"
@@ -238,10 +245,7 @@ LIST_MEETINGS_SCHEMA = {
         "properties": {
             "start": {
                 "type": "string",
-                "description": (
-                    "第一天，照使用者的說法填，工具會換算成日期："
-                    "今天、明天、本週一、下週五，或 YYYY-MM-DD"
-                ),
+                "description": f"第一天。{_USERS_WORDS}",
             },
             "end": {
                 "type": "string",
@@ -255,6 +259,10 @@ LIST_MEETINGS_SCHEMA = {
                     "rooms：會議室的所有會議，含別人訂的"
                     "（「小會議室有沒有空」「誰訂了大會議室」，或要找某一場會議來移動、修改、邀請人）"
                 ),
+            },
+            "room": {
+                "type": "string",
+                "description": "只問某一間會議室時填，例如 小、中、大；scope 要填 rooms。沒指定哪一間就不要填",
             },
         },
         "required": ["start", "end", "scope"],
@@ -275,7 +283,7 @@ BOOK_MEETINGS_SCHEMA = {
             "title": {"type": "string", "description": "會議名稱，照使用者的寫法一字不差"},
             "start": {
                 "type": "string",
-                "description": "第一天，照使用者的說法填：明天、下週一，或 YYYY-MM-DD",
+                "description": f"第一天。{_USERS_WORDS}",
             },
             "end": {"type": "string", "description": "最後一天，例如 下週五；只排一天就填跟 start 一樣的"},
             "time": {"type": "string", "description": "時段，例如 10:30-11:30"},
@@ -309,7 +317,7 @@ MOVE_MEETING_SCHEMA = {
             "title": {"type": "string", "description": "會議名稱，照使用者的寫法"},
             "day": {
                 "type": "string",
-                "description": "哪一天，照使用者的說法填：明天、下週三，或 YYYY-MM-DD",
+                "description": f"哪一天。{_USERS_WORDS}",
             },
             "to_room": {"type": "string", "description": "要移去的會議室，例如 大"},
             "start": {
