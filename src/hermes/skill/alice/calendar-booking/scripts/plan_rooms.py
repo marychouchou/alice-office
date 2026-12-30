@@ -2,8 +2,7 @@
 
 The agent kept getting this wrong by hand over a whole month: it misread busy
 times, booked public holidays, and then reported everything as verified. This
-does the date and overlap arithmetic, and prints ready-to-use `create_events`
-arguments. Run again after booking, it reports what is still missing.
+does the date and overlap arithmetic. `book_rooms.py` books what it finds.
 
 Standard library only, so it runs with any Python in the container.
 """
@@ -187,8 +186,18 @@ def parse(value: str) -> datetime:
     return datetime.fromisoformat(value.replace("Z", "+00:00")).astimezone(TAIPEI)
 
 
-def plan(args: argparse.Namespace) -> str:
-    """Build the whole report."""
+@dataclass(frozen=True)
+class Day:
+    """What to do about one day: the count it adds to, its wording, the room to book."""
+
+    slot: tuple[datetime, datetime]
+    kind: str
+    text: str
+    room: Room | None
+
+
+def assess(args: argparse.Namespace) -> tuple[list[Room], list[Day]]:
+    """Look at every requested day as the calendars stand now."""
     first, last = args.start, args.end
     if not first <= last <= first + timedelta(days=MAX_DAYS):
         raise PlanError(f"日期範圍要由前到後，而且一次最多 {MAX_DAYS} 天。")
@@ -199,40 +208,46 @@ def plan(args: argparse.Namespace) -> str:
     holidays = {} if args.include_holidays else load_holidays(begin, until)
     busy = load_busy(rooms, begin, until)
     booked = load_booked(rooms, begin, until)
-
-    lines = [
-        f"{r.label} = {r.booking_name}（另查 {len(r.resource_ids)} 個資源行事曆）" for r in rooms
-    ]
-    lines.append("")
-    todo: dict[str, list[dict[str, str]]] = {r.label: [] for r in rooms}
-    counts = {"已經有": 0, "要建立": 0, "全滿": 0, "國定假日": 0, "有問題": 0}
+    wanted = args.days or (WEEKDAYS if first == last else WEEKDAYS[:5])
+    days = []
     for offset in range((last - first).days + 1):
         day = first + timedelta(days=offset)
-        if WEEKDAYS[day.weekday()] not in args.days:
+        if WEEKDAYS[day.weekday()] not in wanted:
             continue
         slot = (
             datetime.combine(day, args.time[0], TAIPEI),
             datetime.combine(day, args.time[1], TAIPEI),
         )
-        kind, text, room = judge_day(args.title, slot, rooms, holidays, busy, booked)
-        counts[kind] += 1
-        lines.append(f"{day.isoformat()} 週{WEEKDAYS[day.weekday()]}  {text}")
-        if room:
-            event = {
-                "summary": args.title,
-                "start": slot[0].isoformat(),
-                "end": slot[1].isoformat(),
-            }
-            todo[room.label].append(event)
+        days.append(Day(slot, *judge_day(args.title, slot, rooms, holidays, busy, booked)))
+    if not days:
+        raise PlanError(f"這段日期裡沒有星期{'、'.join(wanted)}，沒有可以排的日子。")
+    return rooms, days
+
+
+def day_name(day: date) -> str:
+    """A date with its weekday, so a wrong one stands out."""
+    return f"{day.isoformat()} 週{WEEKDAYS[day.weekday()]}"
+
+
+def plan(args: argparse.Namespace) -> str:
+    """Build the whole report."""
+    rooms, days = assess(args)
+    lines = [
+        f"{r.label} = {r.booking_name}（另查 {len(r.resource_ids)} 個資源行事曆）" for r in rooms
+    ]
+    lines += ["", *(f"{day_name(d.slot[0].date())}  {d.text}" for d in days)]
+    counts = {
+        kind: sum(d.kind == kind for d in days)
+        for kind in ("已經有", "要建立", "全滿", "國定假日", "有問題")
+    }
     lines += ["", "合計：" + "、".join(f"{k} {v} 天" for k, v in counts.items())]
-    for room in rooms:
-        if todo[room.label]:
-            arguments = {"calendarId": room.booking_id, "events": todo[room.label]}
-            lines += [
-                "",
-                f"建在「{room.label}」（{len(todo[room.label])} 筆），create_events 參數照抄：",
-            ]
-            lines.append(json.dumps(arguments, ensure_ascii=False))
+    if counts["要建立"]:
+        # Read right before booking, which is when the agent forgot the second
+        # room and still reported the whole month as booked.
+        lines += [
+            "",
+            "還沒有建立任何會議。要建立就用 book_meetings 工具，填同樣的日期、時間、名稱和會議室。",
+        ]
     return "\n".join(lines)
 
 
@@ -325,16 +340,22 @@ def parse_slot(value: str) -> tuple[time, time]:
     return start, end
 
 
-def main(argv: Sequence[str] | None = None) -> int:
-    """Run the command line."""
-    parser = argparse.ArgumentParser(description="算出每一天該用哪間會議室（只查詢，不建立）")
+def meeting_parser(description: str) -> argparse.ArgumentParser:
+    """The options that describe a meeting, shared with book_rooms.py."""
+    parser = argparse.ArgumentParser(description=description)
     parser.add_argument("--from", dest="start", type=parse_day, required=True)
     parser.add_argument("--to", dest="end", type=parse_day, required=True)
     parser.add_argument("--time", type=parse_slot, required=True, help="10:30-11:30")
     parser.add_argument("--title", required=True, help="會議名稱，一字不差")
     parser.add_argument("--rooms", nargs="+", required=True, help="照優先順序，例如 小 中 大")
-    parser.add_argument("--days", default="一二三四五", help="星期幾要排")
+    parser.add_argument("--days", default="", help="星期幾要排，預設週一到週五；只排一天就是那天")
     parser.add_argument("--include-holidays", action="store_true", help="國定假日也要排")
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """Run the command line."""
+    parser = meeting_parser("算出每一天該用哪間會議室（只查詢，不建立）")
     try:
         report = plan(parser.parse_args(argv))
     except PlanError as exc:

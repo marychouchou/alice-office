@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import importlib.util
-import json
 import sys
 from collections.abc import Callable
 from datetime import date
@@ -101,15 +100,17 @@ def test_a_meeting_that_ends_when_ours_starts_is_not_a_clash(
     assert "→ 小" in run(busy, "2027-03-02", "2027-03-02")[1]
 
 
-def test_prints_arguments_ready_for_create_events(run: Callable[..., tuple[int, str]]) -> None:
+def test_says_that_nothing_is_booked_yet(run: Callable[..., tuple[int, str]]) -> None:
     out = run({}, "2027-03-05", "2027-03-08")[1]
 
-    arguments = json.loads(out.strip().splitlines()[-1])
-    assert arguments["calendarId"] == SMALL
-    assert [e["start"] for e in arguments["events"]] == [
-        "2027-03-05T10:30:00+08:00",
-        "2027-03-08T10:30:00+08:00",
-    ]
+    assert "還沒有建立任何會議" in out
+
+
+def test_a_single_saturday_is_planned_but_a_range_skips_it(
+    run: Callable[..., tuple[int, str]],
+) -> None:
+    assert "2027-03-06 週六  → 小" in run({}, "2027-03-06", "2027-03-06")[1]
+    assert "2027-03-06" not in run({}, "2027-03-05", "2027-03-08")[1]
 
 
 def test_skips_public_holidays_but_not_festivals(run: Callable[..., tuple[int, str]]) -> None:

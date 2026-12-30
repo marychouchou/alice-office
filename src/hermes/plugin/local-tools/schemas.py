@@ -225,6 +225,67 @@ OCR_SCHEMA = {
     },
 }
 
+LIST_MEETINGS_SCHEMA = {
+    "description": (
+        "查有什麼會議、行程，或會議室有沒有空（只查詢，不會更動任何會議）。"
+        "一次查完使用者的 Google Calendar 個人行事曆和所有會議室的預約行事曆。"
+        "只是要查會議時用這個，不要用 list_events：會議多半訂在會議室的行事曆上，"
+        "只查個人行事曆會把有會議說成沒有。"
+    ),
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "start": {
+                "type": "string",
+                "description": (
+                    "第一天，照使用者的說法填，工具會換算成日期："
+                    "今天、明天、本週一、下週五，或 YYYY-MM-DD"
+                ),
+            },
+            "end": {
+                "type": "string",
+                "description": "最後一天，格式同 start；只查一天就填跟 start 一樣的",
+            },
+        },
+        "required": ["start", "end"],
+    },
+}
+
+BOOK_MEETINGS_SCHEMA = {
+    "description": (
+        "新訂會議並預約會議室，一天或一整段日期都用這一個工具，只要呼叫一次。"
+        "它會逐日查衝突、照順序挑有空的會議室、跳過國定假日、建立會議，最後重新讀取行事曆核對。"
+        "照它的輸出回報：寫「還沒排好」的日子就是沒有排好。"
+        "已經有的會議會跳過，所以重複執行是安全的。只會新增；移動、修改、取消、"
+        "邀請人加入既有的會議不要用這個。"
+    ),
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "title": {"type": "string", "description": "會議名稱，照使用者的寫法一字不差"},
+            "start": {
+                "type": "string",
+                "description": "第一天，照使用者的說法填：明天、下週一，或 YYYY-MM-DD",
+            },
+            "end": {"type": "string", "description": "最後一天，例如 下週五；只排一天就填跟 start 一樣的"},
+            "time": {"type": "string", "description": "時段，例如 10:30-11:30"},
+            "rooms": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": "會議室，照使用者說的優先順序，例如 [\"小\", \"中\", \"大\"]；前面的有衝突才用後面的",
+            },
+            "days": {"type": "string", "description": "星期幾要排，例如 一三五；不填就是週一到週五"},
+            "include_holidays": {"type": "boolean", "description": "使用者說國定假日也要排才填 true"},
+            "attendees": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": "要邀請的 email，會寄出邀請；使用者沒說就不要填",
+            },
+        },
+        "required": ["title", "start", "end", "time", "rooms"],
+    },
+}
+
 SHARE_FILE_SCHEMA = {
     "description": (
         "把一個檔案交給使用者下載。**要讓使用者拿到檔案只能用這個工具**——"

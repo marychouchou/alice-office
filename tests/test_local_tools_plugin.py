@@ -120,3 +120,65 @@ def test_share_file_sanitizes_the_filename(tmp_path: Path, monkeypatch: pytest.M
     result = _share(source, home, monkeypatch)
 
     assert result["filename"] == "re_port.md"
+
+
+def test_list_meetings_passes_the_users_words_to_the_skill_script(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[tuple[Path, list[str]]] = []
+
+    def fake_run(script: Path, argv: list[str], **_: object) -> str:
+        calls.append((script, argv))
+        return "{}"
+
+    monkeypatch.setattr(local_tools, "_run", fake_run)
+
+    local_tools.handle_list_meetings({"start": "下週一", "end": "下週五"})
+    local_tools.handle_list_meetings({"start": "明天", "end": "明天"})
+
+    assert [argv for _, argv in calls] == [
+        ["--from=下週一", "--to=下週五"],
+        ["--from=明天", "--to=明天"],
+    ]
+
+
+def test_calendar_tools_run_scripts_that_ship_with_the_skill() -> None:
+    """The plugin and the skill are separate templates, so the path can drift."""
+    for script in (local_tools._MEETINGS_SCRIPT, local_tools._BOOKING_SCRIPT):
+        relative = script.relative_to(local_tools._HERMES_HOME / "skills")
+        assert (_TOOLS_PATH.parents[2] / "skill" / relative).is_file()
+
+
+def test_calendar_tools_refuse_a_missing_last_day_instead_of_assuming_one_day() -> None:
+    meeting = {"title": "x", "start": "下週一", "time": "10:30-11:30", "rooms": ["小"]}
+
+    assert "end" in json.loads(local_tools.handle_list_meetings({"start": "下週一"}))["error"]
+    assert "end" in json.loads(local_tools.handle_book_meetings(meeting))["error"]
+
+
+def test_book_meetings_accepts_rooms_as_a_list_or_as_text(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[list[str]] = []
+    monkeypatch.setattr(local_tools, "_run", lambda _s, argv, **_k: calls.append(argv) or "{}")
+    meeting = {"title": "--(RD) daily", "start": "下週一", "end": "下週五", "time": "10:30-11:30"}
+
+    local_tools.handle_book_meetings({**meeting, "rooms": ["小", "大"]})
+    local_tools.handle_book_meetings({**meeting, "rooms": "小, 大"})
+
+    assert calls[0] == calls[1]
+    assert calls[0][:4] == [
+        "--title=--(RD) daily",
+        "--from=下週一",
+        "--to=下週五",
+        "--time=10:30-11:30",
+    ]
+    assert calls[0][4:] == ["--rooms", "小", "大"]
+
+
+def test_book_meetings_names_what_is_missing() -> None:
+    result = json.loads(
+        local_tools.handle_book_meetings({"title": "x", "start": "明天", "end": "明天"})
+    )
+
+    assert result == {"error": "缺少參數：time、rooms"}

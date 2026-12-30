@@ -401,6 +401,58 @@ def handle_share_file(args: dict, **_: Any) -> str:
     )
 
 
+# ─── list_meetings ───────────────────────────────────────────────────────────
+
+# The script belongs to the calendar-booking skill, whose booking planner shares
+# its code. It is exposed as a tool because gemma-4-26b, told in the prompt to run
+# it in the terminal, kept calling list_events on the personal calendar instead.
+_CALENDAR_SCRIPTS = _HERMES_HOME / "skills" / "alice" / "calendar-booking" / "scripts"
+_MEETINGS_SCRIPT = _CALENDAR_SCRIPTS / "list_meetings.py"
+_BOOKING_SCRIPT = _CALENDAR_SCRIPTS / "book_rooms.py"
+
+
+# Never assume a missing end means one day. The agent left it out when asked for a
+# whole week, got Monday booked, and told the user the week was done.
+_NEED_BOTH_DAYS = "start 和 end 都要填；只有一天就填一樣的，一整週就填 下週一 和 下週五"
+
+
+def handle_list_meetings(args: dict, **_: Any) -> str:
+    start, end = (str(args.get(key) or "").strip() for key in ("start", "end"))
+    if not (start and end):
+        return json.dumps({"error": _NEED_BOTH_DAYS}, ensure_ascii=False)
+    return _run(_MEETINGS_SCRIPT, [f"--from={start}", f"--to={end}"], timeout=90)
+
+
+def _words(value: Any) -> list[str]:
+    """Accept a list, or one string the model joined with commas or spaces."""
+    items = value if isinstance(value, list) else re.split(r"[,，、\s]+", str(value or ""))
+    return [str(item).strip() for item in items if str(item).strip()]
+
+
+def handle_book_meetings(args: dict, **_: Any) -> str:
+    text = {k: str(args.get(k) or "").strip() for k in ("title", "start", "end", "time", "days")}
+    rooms = _words(args.get("rooms"))
+    if not (text["start"] and text["end"]):
+        return json.dumps({"error": _NEED_BOTH_DAYS}, ensure_ascii=False)
+    missing = [k for k in ("title", "time") if not text[k]] + ([] if rooms else ["rooms"])
+    if missing:
+        return json.dumps({"error": f"缺少參數：{'、'.join(missing)}"}, ensure_ascii=False)
+    argv = [
+        f"--title={text['title']}",
+        f"--from={text['start']}",
+        f"--to={text['end']}",
+        f"--time={text['time']}",
+        "--rooms", *rooms,
+    ]
+    if text["days"]:
+        argv.append(f"--days={text['days']}")
+    if args.get("include_holidays") is True:
+        argv.append("--include-holidays")
+    if attendees := _words(args.get("attendees")):
+        argv += ["--attendees", *attendees]
+    return _run(_BOOKING_SCRIPT, argv, timeout=240)
+
+
 # ─── browser_task ────────────────────────────────────────────────────────────
 
 _BROWSER_SCRIPT = TOOLS_ROOT / "browser" / "alice-browser-task.py"

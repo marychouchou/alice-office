@@ -30,20 +30,22 @@ _WEEKDAYS = "一二三四五六日"
 # violation did the damage, for the turns where the agent skips it anyway —
 # which it does when a handoff summary already looks like enough to go on.
 #
-# The lookup exception comes last and stays narrow. Put first, it taught the
-# agent that calendars need no skill: it then skipped the skill for bookings as
-# well and made up calendar ids.
+# Both kinds of request name their first tool call. A lookup described only as an
+# exception was not enough for gemma-4-26b: it queried the personal calendar and
+# told the user there were no meetings, because those are booked on the rooms'
+# calendars. Hearing "google calendar" pulled it to the Google tools again.
 CALENDAR_SKILL_HINT = (
-    "【行事曆】要建立、移動、修改、刪除會議，或訂會議室、邀請人參加會議時，如果這段對話還沒讀過"
-    "排會議的 skill，第一個工具呼叫必須是 skill_view(name='calendar-booking')，再照它的步驟做。"
-    "「下週三」這類說法照原話填給它的小程式換算，不要自己換成日期。"
+    "【行事曆】先分清楚是哪一種：\n"
+    "1. 要建立、移動、修改、刪除會議，或訂會議室、邀請人：如果這段對話還沒讀過排會議的 skill，"
+    "第一個工具呼叫必須是 skill_view(name='calendar-booking')，再照它的步驟做。"
     "交接摘要或記憶裡已經有會議室規則和行事曆 ID，也一樣要先讀。"
+    "「下週三」這類說法照原話填給它的小程式換算，不要自己換成日期。"
     "會議室有自己的預約行事曆時，會議建在那裡，不是個人行事曆；"
-    "建立之前先查每一天的衝突，建完再查一次才回報。\n"
-    "唯一的例外是使用者只問「有什麼會議」、不要求任何變更：這時不用讀 skill，直接用 terminal 執行 "
-    "python /opt/data/skills/alice/calendar-booking/scripts/list_meetings.py"
-    " --from 明天 --to 明天（填使用者說的那天，例如 今天、本週一、下週五，程式會換成日期；也可以填 YYYY-MM-DD），"
-    "它會一次查完個人和所有會議室的行事曆，照輸出回答即可。顯示「失敗」是沒查到，不是沒有會議。"
+    "新訂會議用 book_meetings 工具，它會查衝突、建立並核對；照它的輸出回報，"
+    "沒有核對過就不能說已經排好。\n"
+    "2. 只是查，不要求任何變更（有什麼會議、某間會議室有沒有空；使用者說「google calendar」也算）："
+    "不用讀 skill，也不用先查現在時間，直接用 list_meetings 工具，照輸出回答。"
+    "顯示「失敗」是沒查到，不是沒有會議。"
 )
 
 

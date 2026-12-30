@@ -1,6 +1,6 @@
 """local-tools plugin — Alice 本機工具包。
 
-Registers 8 tools into the 'local_tools' toolset:
+Registers 10 tools into the 'local_tools' toolset:
   hr         台灣薪資試算 (alice-tools-pack/hr/)
   law        台灣法規查詢 (alice-tools-pack/law/)
   math       工程數學計算機 (alice-tools-pack/math/)
@@ -8,14 +8,18 @@ Registers 8 tools into the 'local_tools' toolset:
   research   AI 助理生態系查詢 (alice-tools-pack/research/)
   image_ocr  PDF／圖片讀取（文字層優先、掃描頁走視覺模型） (alice-tools-pack/image-ocr/)
   share_file 把產出的檔案交給使用者下載（回傳 outbox:// 佔位連結，router 改寫）
+  list_meetings 查會議：個人和所有會議室的行事曆一次查完（calendar-booking skill 的程式）
+  book_meetings 新訂會議：查衝突、挑會議室、建立、核對一次做完（同上）
   webdriver  瀏覽器自動化 (alice-tools-pack/browser/；依賴未安裝時 check_fn=False)
 
 工具名稱刻意避開 hermes 內建的 'memory' 與 'browser'，防止撞名。
 """
 
 from .schemas import (
+    BOOK_MEETINGS_SCHEMA,
     HR_SCHEMA,
     LAW_SCHEMA,
+    LIST_MEETINGS_SCHEMA,
     MATH_SCHEMA,
     LONGMEM_SCHEMA,
     OCR_SCHEMA,
@@ -24,8 +28,10 @@ from .schemas import (
     WEBDRIVER_SCHEMA,
 )
 from .tools import (
+    handle_book_meetings,
     handle_hr,
     handle_law,
+    handle_list_meetings,
     handle_math,
     handle_longmem,
     handle_ocr,
@@ -47,6 +53,8 @@ _TOOLS = (
     ("research",   RESEARCH_SCHEMA,   handle_research,   None,                    "🔭"),
     ("image_ocr",  OCR_SCHEMA,        handle_ocr,        None,                    "🖼️"),
     ("share_file", SHARE_FILE_SCHEMA, handle_share_file, None,                    "📎"),
+    ("list_meetings", LIST_MEETINGS_SCHEMA, handle_list_meetings, None,             "📅"),
+    ("book_meetings", BOOK_MEETINGS_SCHEMA, handle_book_meetings, None,             "📅"),
     ("webdriver",  WEBDRIVER_SCHEMA,  handle_webdriver,  check_browser_available, "🌐"),
 )
 

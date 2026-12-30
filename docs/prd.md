@@ -277,8 +277,9 @@ flowchart TD
 - **授權一次就持續有效**：router 在每一輪進 agent 前，把剩不到 30 分鐘的 access token
   用 refresh token 換新（`google_oauth.refresh_member_token`），使用者不會因為 Google 的
   一小時效期而被要求重新授權。只有 refresh token 本身失效（使用者撤銷等）才會再要一次連結。
-- **每一輪都帶日期**：system prompt 附上台灣時間的今天、本週與下週日期表，並指示 agent 動
-  行事曆前先讀 `calendar-booking` skill（`turn_context.build_turn_context`）。
+- **每一輪都帶日期**：system prompt 附上台灣時間的今天、本週與下週日期表，並指示 agent 變更
+  行事曆前先讀 `calendar-booking` skill；只是查會議則用 `list_meetings` 工具，一次查完個人和所有
+  會議室的行事曆（`turn_context.build_turn_context`、`local-tools` plugin）。
 - **notice 仍然存在**：token 有效但當初授權時還沒要求 Drive scope（舊授權）→ 照常
   呼叫 agent，並多推播一則重新授權提示（calendar／gmail 仍可用）；對應
   `gate_status="notice"`。

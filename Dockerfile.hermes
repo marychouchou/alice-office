@@ -210,6 +210,7 @@ RUN which geckodriver firefox node npm tools-python \
     && test -f /opt/hermes/skills/alice/calendar-booking/SKILL.md \
     && test -f /opt/hermes/skills/alice/calendar-booking/scripts/plan_rooms.py \
     && test -f /opt/hermes/skills/alice/calendar-booking/scripts/list_meetings.py \
+    && test -f /opt/hermes/skills/alice/calendar-booking/scripts/book_rooms.py \
     && test -d /opt/node_modules/@modelcontextprotocol/sdk \
     && test -d /opt/node_modules/zod \
     && test -d /opt/node_modules/@cocal/google-calendar-mcp \

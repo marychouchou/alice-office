@@ -74,6 +74,8 @@ Plugin 的執行資料（SQLite DB、法規快取、截圖等）統一放在：
 | `longmem` | `alice-tools-pack/memory/` | 本機長期記憶（原名 `memory`，與 hermes 內建衝突改名） |
 | `research` | `alice-tools-pack/research/` | AI 助理生態系查詢 |
 | `image_ocr` | `alice-tools-pack/image-ocr/` | PDF／圖片讀取（PDF 文字層優先、掃描頁才走視覺模型） |
+| `list_meetings` | `calendar-booking` skill 的 `scripts/list_meetings.py` | 查會議：個人和所有會議室的行事曆一次查完；日期吃「明天」「下週三」這種說法 |
+| `book_meetings` | 同上，`scripts/book_rooms.py` | 新訂會議：查衝突、照順序挑會議室、建立，再讀一次行事曆核對；只新增，重跑不會重複 |
 | `webdriver` | `alice-tools-pack/browser/` | 瀏覽器自動化（原名 `browser`，與 hermes 內建衝突改名） |
 
 > **注意：** hermes 的 `tools list` 指令顯示的 `memory` 和 `browser` 是 hermes 內建工具，不是本 plugin 的工具。
