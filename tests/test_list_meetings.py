@@ -56,7 +56,7 @@ def test_merges_the_personal_and_room_calendars_in_time_order(
             "2026-12-30T10:00:00+08:00",
             "2026-12-30T11:00:00+08:00",
             "別人的",
-            attendees=[{"email": "x@example.com"}],
+            creator={"email": "x@example.com"},
         ),
     ]
 
@@ -65,7 +65,7 @@ def test_merges_the_personal_and_room_calendars_in_time_order(
     assert out.index("10:30-11:30｜daily｜會議室(小)(3)預約｜你建立的") < out.index(
         "14:00-15:00｜牙醫"
     )
-    assert "10:00-11:00｜別人的｜會議室(小)(3)預約｜別人訂的\n" in out
+    assert "10:00-11:00｜別人的｜會議室(小)(3)預約｜別人訂的，建立者 x@example.com\n" in out
 
 
 def test_other_peoples_meetings_are_left_out_unless_asked_for(
