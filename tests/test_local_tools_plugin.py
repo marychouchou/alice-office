@@ -134,17 +134,24 @@ def test_list_meetings_passes_the_users_words_to_the_skill_script(
     monkeypatch.setattr(local_tools, "_run", fake_run)
 
     local_tools.handle_list_meetings({"start": "下週一", "end": "下週五"})
-    local_tools.handle_list_meetings({"start": "明天", "end": "明天"})
+    local_tools.handle_list_meetings({"start": "明天", "end": "明天", "scope": "rooms"})
+    local_tools.handle_list_meetings({"start": "明天", "end": "明天", "scope": "全部"})
 
     assert [argv for _, argv in calls] == [
-        ["--from=下週一", "--to=下週五"],
-        ["--from=明天", "--to=明天"],
+        ["--from=下週一", "--to=下週五", "--scope=mine"],
+        ["--from=明天", "--to=明天", "--scope=rooms"],
+        ["--from=明天", "--to=明天", "--scope=mine"],
     ]
 
 
 def test_calendar_tools_run_scripts_that_ship_with_the_skill() -> None:
     """The plugin and the skill are separate templates, so the path can drift."""
-    for script in (local_tools._MEETINGS_SCRIPT, local_tools._BOOKING_SCRIPT):
+    scripts = (
+        local_tools._MEETINGS_SCRIPT,
+        local_tools._BOOKING_SCRIPT,
+        local_tools._MOVING_SCRIPT,
+    )
+    for script in scripts:
         relative = script.relative_to(local_tools._HERMES_HOME / "skills")
         assert (_TOOLS_PATH.parents[2] / "skill" / relative).is_file()
 
@@ -182,3 +189,16 @@ def test_book_meetings_names_what_is_missing() -> None:
     )
 
     assert result == {"error": "缺少參數：time、rooms"}
+
+
+def test_move_meeting_passes_the_users_words_and_names_what_is_missing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[list[str]] = []
+    monkeypatch.setattr(local_tools, "_run", lambda _s, argv, **_k: calls.append(argv) or "{}")
+
+    local_tools.handle_move_meeting({"title": "(RD) daily", "day": "下週三", "to_room": "大"})
+    result = json.loads(local_tools.handle_move_meeting({"title": "x", "day": "下週三"}))
+
+    assert calls == [["--title=(RD) daily", "--day=下週三", "--to=大"]]
+    assert "to_room" in result["error"]

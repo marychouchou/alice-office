@@ -12,6 +12,7 @@ import pytest
 from pydantic import ValidationError
 
 from alice_office_router.agent_turn import AGENT_FAILURE_NOTICE, AGENT_TIMEOUT_NOTICE
+from alice_office_router.calendar_guard import UNVERIFIED_NOTE
 from alice_office_router.channels.base import InboundMessage
 from alice_office_router.config import Settings
 from alice_office_router.hermes_client import AgentReply
@@ -127,12 +128,16 @@ def _group_msg(
 # Also defined in tests/test_warmup.py (same fixture; keep in sync): two
 # pipeline tests here assert that a turn no longer starts a warm-up.
 _TURN_CONTEXT = "（今天的日期表）"
+_STAMP = "［傳送時間］"
 
 
 @pytest.fixture(autouse=True)
 def _fixed_turn_context() -> Iterator[None]:
-    """Pin the per-turn date table, which would otherwise change every day."""
-    with patch("alice_office_router.core.build_turn_context", return_value=_TURN_CONTEXT):
+    """Pin the date table and message stamp, which would otherwise change with the clock."""
+    with (
+        patch("alice_office_router.core.build_turn_context", return_value=_TURN_CONTEXT),
+        patch("alice_office_router.core.annotate_message", new=lambda text, _now: _STAMP + text),
+    ):
         yield
 
 
@@ -183,7 +188,7 @@ async def test_ok_status_returns_only_agent_reply(tmp_path: Path) -> None:
     mock_ask.assert_awaited_once_with(
         "http://hermes_line_room_AAA:8642",
         "line_room_AAA",
-        "哈囉",
+        f"{_STAMP}哈囉",
         "test_api_server_key",
         idle_timeout_seconds=120.0,
         max_seconds=3600.0,
@@ -192,6 +197,38 @@ async def test_ok_status_returns_only_agent_reply(tmp_path: Path) -> None:
     assert texts == ["哈囉，我是 Hermes"]
     # Epoch 0 stays 0 with no trigger — backward compatible with existing sessions.
     assert load_state(settings, "line_room_AAA").epoch == 0
+
+
+@pytest.mark.parametrize(
+    ("second", "delivered"),
+    [
+        (AgentReply(text="今天有一場 daily meeting", tool_calls=1), "今天有一場 daily meeting"),
+        (AgentReply(text="今天沒有會議", tool_calls=0), f"今天沒有會議\n\n{UNVERIFIED_NOTE}"),
+    ],
+)
+async def test_a_schedule_given_without_looking_is_asked_again_not_delivered(
+    tmp_path: Path, second: AgentReply, delivered: str
+) -> None:
+    """Yesterday's schedule was once delivered as today's, with no tool used."""
+    from alice_office_router.core import process_inbound
+
+    stale = AgentReply(text="今天的會議：10:00–11:00 平台系統會議", tool_calls=0)
+    with (
+        patch("alice_office_router.core.check_google_authorization", return_value=("ok", None)),
+        patch(
+            "alice_office_router.agent_turn.get_or_create_container",
+            return_value="http://hermes_line_room_AAA:8642",
+        ),
+        patch(
+            "alice_office_router.agent_turn.ask_hermes_agent",
+            new=AsyncMock(side_effect=[stale, second]),
+        ) as mock_ask,
+    ):
+        result = await process_inbound(_msg("我今天有什麼會議"), _settings(DATA_DIR=tmp_path))
+
+    assert result.texts == [delivered]
+    assert mock_ask.await_count == 2
+    assert "我今天有什麼會議" in mock_ask.await_args_list[1].args[2]
 
 
 async def test_outbox_marker_in_a_reply_becomes_a_download_url(tmp_path: Path) -> None:
@@ -735,6 +772,7 @@ async def test_addressed_group_builds_tagged_prompt_under_system_message(tmp_pat
     # observed during the agent call survives (see clear_observed).
     mock_clear.assert_called_once_with(settings, "line_C1", observed)
     prompt = mock_ask.call_args.args[2]
+    assert prompt.startswith(_STAMP)
     assert "[李小華|U2] 早" in prompt
     assert "[王小明|U1] 幫我排會議" in prompt
     assert "[背景結束]" in prompt
@@ -949,7 +987,7 @@ async def test_handoff_failure_still_rotates_clean_slate(tmp_path: Path) -> None
     assert load_state(settings, "line_room_AAA").epoch == 2
     # No summary => the new epoch's first message is the plain user text.
     new_call = next(c for c in calls if c.session_id == "line_room_AAA#2")
-    assert new_call.text == "今天的進度"
+    assert new_call.text == f"{_STAMP}今天的進度"
     assert "交接摘要" not in new_call.text
 
 
@@ -1426,6 +1464,7 @@ async def test_same_room_turns_run_one_at_a_time(
         max_seconds: float,
         system: str | None = None,
     ) -> AgentReply:
+        text = text.removeprefix(_STAMP)
         trace.append(f"enter:{text}")
         if text == "第一則":
             first_entered.set()

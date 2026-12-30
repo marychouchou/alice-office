@@ -409,6 +409,7 @@ def handle_share_file(args: dict, **_: Any) -> str:
 _CALENDAR_SCRIPTS = _HERMES_HOME / "skills" / "alice" / "calendar-booking" / "scripts"
 _MEETINGS_SCRIPT = _CALENDAR_SCRIPTS / "list_meetings.py"
 _BOOKING_SCRIPT = _CALENDAR_SCRIPTS / "book_rooms.py"
+_MOVING_SCRIPT = _CALENDAR_SCRIPTS / "move_rooms.py"
 
 
 # Never assume a missing end means one day. The agent left it out when asked for a
@@ -420,7 +421,12 @@ def handle_list_meetings(args: dict, **_: Any) -> str:
     start, end = (str(args.get(key) or "").strip() for key in ("start", "end"))
     if not (start and end):
         return json.dumps({"error": _NEED_BOTH_DAYS}, ensure_ascii=False)
-    return _run(_MEETINGS_SCRIPT, [f"--from={start}", f"--to={end}"], timeout=90)
+    # Anything but an explicit "rooms" is the narrow answer: other people's
+    # meetings must not reach the reply because the model left a field out.
+    scope = "rooms" if args.get("scope") == "rooms" else "mine"
+    return _run(
+        _MEETINGS_SCRIPT, [f"--from={start}", f"--to={end}", f"--scope={scope}"], timeout=90
+    )
 
 
 def _words(value: Any) -> list[str]:
@@ -451,6 +457,16 @@ def handle_book_meetings(args: dict, **_: Any) -> str:
     if attendees := _words(args.get("attendees")):
         argv += ["--attendees", *attendees]
     return _run(_BOOKING_SCRIPT, argv, timeout=240)
+
+
+def handle_move_meeting(args: dict, **_: Any) -> str:
+    text = {k: str(args.get(k) or "").strip() for k in ("title", "day", "to_room", "start")}
+    if missing := [k for k in ("title", "day", "to_room") if not text[k]]:
+        return json.dumps({"error": f"缺少參數：{'、'.join(missing)}"}, ensure_ascii=False)
+    argv = [f"--title={text['title']}", f"--day={text['day']}", f"--to={text['to_room']}"]
+    if text["start"]:
+        argv.append(f"--start={text['start']}")
+    return _run(_MOVING_SCRIPT, argv, timeout=120)
 
 
 # ─── browser_task ────────────────────────────────────────────────────────────

@@ -279,7 +279,10 @@ flowchart TD
   一小時效期而被要求重新授權。只有 refresh token 本身失效（使用者撤銷等）才會再要一次連結。
 - **每一輪都帶日期**：system prompt 附上台灣時間的今天、本週與下週日期表，並指示 agent 變更
   行事曆前先讀 `calendar-booking` skill；只是查會議則用 `list_meetings` 工具，一次查完個人和所有
-  會議室的行事曆（`turn_context.build_turn_context`、`local-tools` plugin）。
+  會議室的行事曆，預設只列使用者自己的會議（他建立的、名單上有他的、在他個人行事曆上的），每次被問都
+  重新查。每則訊息也附上傳送時間和「問會議就重新查」的提醒，避免 agent 照抄同一段對話裡昨天的答案；
+  如果這一輪沒用任何工具卻在講行事曆內容，router 不送出，要求 agent 查完重答（`calendar_guard`）
+  （`turn_context.build_turn_context`、`turn_context.annotate_message`、`local-tools` plugin）。
 - **notice 仍然存在**：token 有效但當初授權時還沒要求 Drive scope（舊授權）→ 照常
   呼叫 agent，並多推播一則重新授權提示（calendar／gmail 仍可用）；對應
   `gate_status="notice"`。

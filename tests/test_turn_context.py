@@ -5,7 +5,11 @@ from __future__ import annotations
 from datetime import UTC, datetime
 from pathlib import Path
 
-from alice_office_router.turn_context import CALENDAR_SKILL_HINT, build_turn_context
+from alice_office_router.turn_context import (
+    CALENDAR_SKILL_HINT,
+    annotate_message,
+    build_turn_context,
+)
 
 
 def test_lists_this_week_and_next_week_with_full_years_across_new_year() -> None:
@@ -53,3 +57,11 @@ def test_tomorrow_is_spelled_out_across_a_year_boundary() -> None:
 
     assert "昨天＝2026-12-30（週三）、今天＝2026-12-31（週四）" in text
     assert "明天＝2027-01-01（週五）、後天＝2027-01-02（週六）" in text
+
+
+def test_a_message_carries_the_taipei_time_it_was_sent_and_a_lookup_reminder() -> None:
+    """17:05 UTC on Tuesday is already Wednesday for the user."""
+    annotated = annotate_message("我今天有什麼會議", datetime(2026, 12, 29, 17, 5, tzinfo=UTC))
+
+    assert annotated.startswith("[2026-12-30 週三 01:05] 我今天有什麼會議\n\n（系統附註：")
+    assert "list_meetings" in annotated

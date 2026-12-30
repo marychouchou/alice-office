@@ -231,6 +231,7 @@ LIST_MEETINGS_SCHEMA = {
         "一次查完使用者的 Google Calendar 個人行事曆和所有會議室的預約行事曆。"
         "只是要查會議時用這個，不要用 list_events：會議多半訂在會議室的行事曆上，"
         "只查個人行事曆會把有會議說成沒有。"
+        "每次被問到都要重新呼叫，不要拿對話裡以前查到的結果來回答。"
     ),
     "parameters": {
         "type": "object",
@@ -246,8 +247,17 @@ LIST_MEETINGS_SCHEMA = {
                 "type": "string",
                 "description": "最後一天，格式同 start；只查一天就填跟 start 一樣的",
             },
+            "scope": {
+                "type": "string",
+                "enum": ["mine", "rooms"],
+                "description": (
+                    "mine：使用者自己的會議（「我今天有什麼會議」「今天有什麼會議」「這週有會嗎」）。"
+                    "rooms：會議室的所有會議，含別人訂的"
+                    "（「小會議室有沒有空」「誰訂了大會議室」，或要找某一場會議來移動、修改、邀請人）"
+                ),
+            },
         },
-        "required": ["start", "end"],
+        "required": ["start", "end", "scope"],
     },
 }
 
@@ -256,7 +266,7 @@ BOOK_MEETINGS_SCHEMA = {
         "新訂會議並預約會議室，一天或一整段日期都用這一個工具，只要呼叫一次。"
         "它會逐日查衝突、照順序挑有空的會議室、跳過國定假日、建立會議，最後重新讀取行事曆核對。"
         "照它的輸出回報：寫「還沒排好」的日子就是沒有排好。"
-        "已經有的會議會跳過，所以重複執行是安全的。只會新增；移動、修改、取消、"
+        "已經有的會議會跳過，所以重複執行是安全的。只會新增；換會議室用 move_meeting；修改、取消、"
         "邀請人加入既有的會議不要用這個。"
     ),
     "parameters": {
@@ -283,6 +293,31 @@ BOOK_MEETINGS_SCHEMA = {
             },
         },
         "required": ["title", "start", "end", "time", "rooms"],
+    },
+}
+
+MOVE_MEETING_SCHEMA = {
+    "description": (
+        "把一場已經訂好的會議移到另一間會議室，時間不變，只要呼叫一次。"
+        "它會自己找到那場會議、確認新的會議室有空、移過去，再重新讀取行事曆核對。"
+        "換會議室只用這個，不要自己建新的再刪舊的，也不要用 update_event 改地點："
+        "會漏掉一步，或把會議弄不見。照它的輸出回報，顯示「失敗」就是沒有移動。"
+    ),
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "title": {"type": "string", "description": "會議名稱，照使用者的寫法"},
+            "day": {
+                "type": "string",
+                "description": "哪一天，照使用者的說法填：明天、下週三，或 YYYY-MM-DD",
+            },
+            "to_room": {"type": "string", "description": "要移去的會議室，例如 大"},
+            "start": {
+                "type": "string",
+                "description": "會議開始時間，例如 10:30；同一天有不只一場同名會議時才填",
+            },
+        },
+        "required": ["title", "day", "to_room"],
     },
 }
 

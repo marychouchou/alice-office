@@ -35,6 +35,11 @@ from structlog.contextvars import bound_contextvars
 
 from alice_office_router.agent_turn import AgentTurn, ask_agent, elapsed_ms
 from alice_office_router.auth_links import publish_auth_links
+from alice_office_router.calendar_guard import (
+    UNVERIFIED_NOTE,
+    is_unchecked_schedule,
+    recheck_prompt,
+)
 from alice_office_router.channels.base import InboundMessage
 from alice_office_router.config import Settings
 from alice_office_router.container_manager import refresh_google_mount
@@ -57,7 +62,7 @@ from alice_office_router.session_hygiene import (
     check_reset_command,
     reset_session,
 )
-from alice_office_router.turn_context import build_turn_context
+from alice_office_router.turn_context import annotate_message, build_turn_context
 
 logger = logging.getLogger(__name__)
 # Structured sink for the events an operator filters on by field (structlog
@@ -163,6 +168,39 @@ def _system_for_turn(prompt: str, extra: str | None) -> str:
     return "\n\n".join(part for part in parts if part is not None)
 
 
+async def _ask_checked(room_key: str, prompt: str, config: Settings, *, system: str) -> AgentTurn:
+    """Ask the agent, sending it back once if it described a calendar it did not read.
+
+    Args:
+        room_key: The room key core routes on.
+        prompt: The user's message as the agent should see it, without the
+            per-turn annotation.
+        config: Application settings.
+        system: The full system prompt for this turn.
+
+    Returns:
+        The turn to deliver. After a second ask it is that one, with both asks'
+        costs added up; the unchecked first answer is never delivered.
+    """
+    first = await ask_agent(
+        room_key, annotate_message(prompt, datetime.now(UTC)), config, system=system
+    )
+    if first.outcome != "replied" or not is_unchecked_schedule(first.text, first.tool_calls):
+        return first
+    second = await ask_agent(
+        room_key, annotate_message(recheck_prompt(prompt), datetime.now(UTC)), config, system=system
+    )
+    unchecked = is_unchecked_schedule(second.text, second.tool_calls)
+    struct_logger.warning("unchecked_schedule_reply", room_key=room_key, still_unchecked=unchecked)
+    return replace(
+        second,
+        text=f"{second.text}\n\n{UNVERIFIED_NOTE}" if unchecked else second.text,
+        rotated=first.rotated or second.rotated,
+        duration_ms=(first.duration_ms or 0) + (second.duration_ms or 0),
+        api_calls=(first.api_calls or 0) + (second.api_calls or 0),
+    )
+
+
 async def _ask_group_agent(
     msg: InboundMessage, config: Settings, *, extra_system: str | None = None
 ) -> AgentTurn:
@@ -191,7 +229,7 @@ async def _ask_group_agent(
     """
     observed = peek_observed(config, msg.room_key)
     prompt = build_group_prompt(observed, msg)
-    turn = await ask_agent(
+    turn = await _ask_checked(
         msg.room_key, prompt, config, system=_system_for_turn(GROUP_SYSTEM_PROMPT, extra_system)
     )
     # "replied" is the only outcome that folds the background in; the `is None`
@@ -223,7 +261,7 @@ async def _reply_for(
     """
     if msg.is_group:
         return await _ask_group_agent(msg, config, extra_system=extra_system)
-    return await ask_agent(
+    return await _ask_checked(
         msg.room_key, msg.text, config, system=_system_for_turn(DIRECT_SYSTEM_PROMPT, extra_system)
     )
 

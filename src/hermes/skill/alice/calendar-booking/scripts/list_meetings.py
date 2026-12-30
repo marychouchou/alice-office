@@ -1,9 +1,13 @@
-"""List the user's meetings for some days, across every calendar at once. Read-only.
+"""List meetings for some days, across every calendar at once. Read-only.
 
 "Do I have meetings today?" took the agent four steps and ~90 seconds: read the
 skill, list the calendars, query each one, then merge the answers. Asking only
 the personal calendar was faster and wrong, because meetings booked in a room
 live on that room's booking calendar.
+
+Those calendars also hold everybody else's meetings, so by default only the
+user's own are listed. Listing all of them with a note on each had the agent
+present a colleague's interview and a board meeting as the user's day.
 """
 
 from __future__ import annotations
@@ -32,6 +36,15 @@ from plan_rooms import (  # noqa: E402
     parse_day,
 )
 
+SCOPE_NOTES = {
+    "mine": (
+        "只列使用者自己的會議：他建立的、名單上有他的、在他個人行事曆上的。"
+        "回答時只講下面這些；之前對話裡列過、下面沒有的，是別人的會議或已經改掉了，不要再提。"
+        "這裡看不出會議室有沒有空，要查會議室或別人訂的會議，scope 改填 rooms。"
+    ),
+    "rooms": "列出會議室的所有會議。標「別人訂的」跟使用者無關，不要說成是使用者的會議。",
+}
+
 
 def involvement(item: dict, me: str) -> str:
     """How the user relates to an event, as a short note; empty when unknown."""
@@ -41,10 +54,32 @@ def involvement(item: dict, me: str) -> str:
     return "你建立的" if item.get("creator", {}).get("email", "").lower() == me else ""
 
 
-def describe(item: dict, day: date, where: str, me: str) -> tuple[str, str] | None:
+def split_by_owner(
+    found: dict[str, list[dict]], me: str
+) -> tuple[list[tuple[str, dict, str]], list[tuple[str, dict, str]]]:
+    """Sort events into (the user's own, everybody else's), as (calendar, event, note).
+
+    Anything on the personal calendar is the user's, which also covers being
+    invited through a mailing list. Google puts a copy of an invitation there,
+    so a meeting that also sits on a room's calendar is kept once, with its room.
+    """
+
+    def key(item: dict) -> tuple[str, str]:
+        return str(item.get("iCalUID") or item.get("id") or id(item)), str(item["start"])
+
+    personal = {key(item): item for item in found.get(me, [])}
+    mine, others = [], []
+    for calendar_id, items in found.items():
+        for item in items if calendar_id != me else []:
+            copy = personal.pop(key(item), None)
+            note = involvement(item, me) or (involvement(copy, me) or "你在名單上" if copy else "")
+            (mine if note else others).append((calendar_id, item, note or "別人訂的"))
+    return mine + [(me, item, involvement(item, me)) for item in personal.values()], others
+
+
+def describe(item: dict, day: date, where: str, note: str) -> tuple[str, str] | None:
     """One event as (sort key, line) for a day, or None when it is not on that day."""
     title = item.get("summary") or "（沒有標題）"
-    note = involvement(item, me)
     tail = f"｜{where}" + (f"｜{note}" if note else "")
     if "date" in item["start"]:
         if not item["start"]["date"] <= day.isoformat() < item["end"]["date"]:
@@ -57,8 +92,8 @@ def describe(item: dict, day: date, where: str, me: str) -> tuple[str, str] | No
     return f"{start:%H:%M}", f"  {start:%H:%M}-{end:%H:%M}｜{title}{tail}"
 
 
-def report(first: date, last: date) -> str:
-    """Build the day-by-day listing."""
+def report(first: date, last: date, scope: str) -> str:
+    """Build the day-by-day listing of the user's meetings, or of every room's."""
     if not first <= last <= first + timedelta(days=MAX_DAYS):
         raise PlanError(f"日期範圍要由前到後，而且一次最多 {MAX_DAYS} 天。")
     begin = datetime.combine(first, time(), TAIPEI)
@@ -66,7 +101,7 @@ def report(first: date, last: date) -> str:
     calendars = list_all("/users/me/calendarList", {"maxResults": "250"})
     me = next((c["id"].lower() for c in calendars if c.get("primary")), "")
     names = {
-        c["id"]: "個人行事曆" if c.get("primary") else calendar_name(c)
+        c["id"].lower() if c.get("primary") else c["id"]: "個人行事曆" if c.get("primary") else calendar_name(c)
         for c in calendars
         if c.get("primary") or c["id"].endswith("@group.calendar.google.com")
     }
@@ -75,7 +110,12 @@ def report(first: date, last: date) -> str:
         found = dict(zip(ids, pool.map(lambda i: list_events(i, begin, until), ids), strict=True))
     holidays = [i for i in found.pop(HOLIDAYS_ID) if is_day_off(i)]
 
-    lines = [f"已查 {len(names)} 個行事曆：{'、'.join(names.values())}"]
+    if not me:
+        raise PlanError("找不到使用者的個人行事曆，分不出哪些是他的會議。")
+    mine, others = split_by_owner(found, me)
+    shown, empty = (mine, "沒有你的會議") if scope == "mine" else (mine + others, "沒有會議")
+
+    lines = [f"已查 {len(names)} 個行事曆：{'、'.join(names.values())}", SCOPE_NOTES[scope]]
     for offset in range((last - first).days + 1):
         day = first + timedelta(days=offset)
         off = [
@@ -87,11 +127,10 @@ def report(first: date, last: date) -> str:
         lines += ["", heading + (f"（國定假日 {'、'.join(off)}）" if off else "")]
         rows = [
             row
-            for calendar_id, items in found.items()
-            for item in items
-            if (row := describe(item, day, names[calendar_id], me))
+            for calendar_id, item, note in shown
+            if (row := describe(item, day, names[calendar_id], note))
         ]
-        lines += [text for _key, text in sorted(rows)] or ["  沒有會議"]
+        lines += [text for _key, text in sorted(rows)] or [f"  {empty}"]
     return "\n".join(lines)
 
 
@@ -100,9 +139,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="列出某段日期的會議（只查詢）")
     parser.add_argument("--from", dest="start", type=parse_day, required=True)
     parser.add_argument("--to", dest="end", type=parse_day, required=True)
+    parser.add_argument("--scope", choices=tuple(SCOPE_NOTES), default="mine")
     args = parser.parse_args(argv)
     try:
-        text = report(args.start, args.end)
+        text = report(args.start, args.end, args.scope)
     except PlanError as exc:
         sys.stderr.write(f"失敗：{exc}\n")
         return 1

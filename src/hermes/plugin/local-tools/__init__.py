@@ -21,6 +21,7 @@ from .schemas import (
     LAW_SCHEMA,
     LIST_MEETINGS_SCHEMA,
     MATH_SCHEMA,
+    MOVE_MEETING_SCHEMA,
     LONGMEM_SCHEMA,
     OCR_SCHEMA,
     RESEARCH_SCHEMA,
@@ -34,6 +35,7 @@ from .tools import (
     handle_list_meetings,
     handle_math,
     handle_longmem,
+    handle_move_meeting,
     handle_ocr,
     handle_research,
     handle_share_file,
@@ -55,6 +57,7 @@ _TOOLS = (
     ("share_file", SHARE_FILE_SCHEMA, handle_share_file, None,                    "📎"),
     ("list_meetings", LIST_MEETINGS_SCHEMA, handle_list_meetings, None,             "📅"),
     ("book_meetings", BOOK_MEETINGS_SCHEMA, handle_book_meetings, None,             "📅"),
+    ("move_meeting", MOVE_MEETING_SCHEMA, handle_move_meeting, None,                "📅"),
     ("webdriver",  WEBDRIVER_SCHEMA,  handle_webdriver,  check_browser_available, "🌐"),
 )
 

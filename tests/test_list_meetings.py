@@ -41,8 +41,8 @@ def calendars(monkeypatch: pytest.MonkeyPatch) -> dict[str, list[dict]]:
     return events
 
 
-def _run(capsys: pytest.CaptureFixture[str], start: str, end: str) -> str:
-    assert list_meetings.main(["--from", start, "--to", end]) == 0
+def _run(capsys: pytest.CaptureFixture[str], start: str, end: str, *more: str) -> str:
+    assert list_meetings.main(["--from", start, "--to", end, *more]) == 0
     return capsys.readouterr().out
 
 
@@ -60,12 +60,46 @@ def test_merges_the_personal_and_room_calendars_in_time_order(
         ),
     ]
 
-    out = _run(capsys, "2026-12-29", "2026-12-30")
+    out = _run(capsys, "2026-12-29", "2026-12-30", "--scope", "rooms")
 
     assert out.index("10:30-11:30｜daily｜會議室(小)(3)預約｜你建立的") < out.index(
         "14:00-15:00｜牙醫"
     )
-    assert "10:00-11:00｜別人的｜會議室(小)(3)預約\n" in out
+    assert "10:00-11:00｜別人的｜會議室(小)(3)預約｜別人訂的\n" in out
+
+
+def test_other_peoples_meetings_are_left_out_unless_asked_for(
+    calendars: dict[str, list[dict]], capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The default listing once told a user about a colleague's meetings as their own."""
+    slot = ("2026-12-29T10:00:00+08:00", "2026-12-29T11:00:00+08:00")
+    calendars[ROOM] = [
+        _event(*slot, "平台系統會議", creator={"email": "chris@example.com"}),
+        _event(*slot, "我訂的", creator={"email": "Me@Example.com"}),
+        _event(*slot, "邀請我的", attendees=[{"email": ME}]),
+    ]
+
+    out = _run(capsys, "2026-12-29", "2026-12-30")
+
+    assert "平台系統會議" not in out
+    assert "｜我訂的｜會議室(小)(3)預約｜你建立的" in out
+    assert "｜邀請我的｜會議室(小)(3)預約｜你在名單上" in out
+    assert "2026-12-30 週三\n  沒有你的會議" in out
+
+
+def test_an_invitation_copied_to_the_personal_calendar_is_listed_once_with_its_room(
+    calendars: dict[str, list[dict]], capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The room's copy names only the mailing list, so the personal copy decides."""
+    slot = ("2026-12-29T10:00:00+08:00", "2026-12-29T11:00:00+08:00")
+    people = [{"email": "rd-team@example.com"}]
+    calendars[ROOM] = [_event(*slot, "全組會議", iCalUID="a@google.com", attendees=people)]
+    calendars[ME] = [_event(*slot, "全組會議", iCalUID="a@google.com", attendees=people)]
+
+    out = _run(capsys, "2026-12-29", "2026-12-29")
+
+    assert out.count("全組會議") == 1
+    assert "｜全組會議｜會議室(小)(3)預約｜你在名單上" in out
 
 
 def test_says_so_when_a_day_is_empty_or_a_holiday(
@@ -82,7 +116,7 @@ def test_says_so_when_a_day_is_empty_or_a_holiday(
 
     out = _run(capsys, "2027-01-01", "2027-01-01")
 
-    assert "2027-01-01 週五（國定假日 元旦）\n  沒有會議" in out
+    assert "2027-01-01 週五（國定假日 元旦）\n  沒有你的會議" in out
 
 
 def test_shows_all_day_and_overnight_events_on_every_day_they_cover(
